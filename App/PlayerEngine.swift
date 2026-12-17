@@ -26,6 +26,14 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var rate: Float = 1.0 { didSet { applyRate() } }
     @Published var loop = false
     @Published var status: String = ""
+    /// File currently previewing via a row preview button, if any.
+    @Published var previewURL: URL?
+    /// AudioShare-style: when a preview finishes, automatically preview
+    /// the next file in the same folder. Persisted.
+    @Published var autoPreviewNext: Bool = UserDefaults.standard.bool(forKey: "autoPreviewNext") {
+        didSet { UserDefaults.standard.set(autoPreviewNext, forKey: "autoPreviewNext") }
+    }
+    private var previewQueue: [URL] = []
 
     private var player: AVAudioPlayer?
     private let engine = AVAudioEngine()
@@ -51,7 +59,8 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         status = "Soundfont set: \(url.lastPathComponent)"
     }
 
-    func play(_ url: URL) {
+    func play(_ url: URL, isPreview: Bool = false) {
+        if !isPreview { previewURL = nil; previewQueue = []; previewStopWork?.cancel() }
         stopAll()
         nowPlaying = url.lastPathComponent
         switch kind(of: url) {
@@ -69,7 +78,7 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
             player = try AVAudioPlayer(contentsOf: url)
             player?.delegate = self
             player?.enableRate = true
-            player?.numberOfLoops = loop ? -1 : 0
+            player?.numberOfLoops = (loop && previewURL == nil) ? -1 : 0
             applyVolume(); applyRate()
             duration = player?.duration ?? 0
             player?.play(); isPlaying = true
@@ -117,7 +126,8 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
                              completionCallbackType: .dataPlayedBack) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, self.isPlaying else { return }
-                if self.loop { self.startOgg(from: 0) } else { self.isPlaying = false; self.position = self.duration }
+                if self.previewURL != nil { self.finishPreview() }
+                else if self.loop { self.startOgg(from: 0) } else { self.isPlaying = false; self.position = self.duration }
             }
         }
         node.play()
@@ -155,26 +165,64 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private var previewStopWork: DispatchWorkItem?
 
-    /// Play a short preview snippet (from the start, or a third in for
-    /// long audio files), then stop. Announced via status.
-    func preview(_ url: URL, seconds: Double = 15) {
-        previewStopWork?.cancel()
-        play(url)
-        guard kind(of: url) == .audio, duration > seconds * 2 else {
-            schedulePreviewStop(after: seconds); return
+    /// AudioShare-style row preview button: tap previews, tap again stops.
+    /// `queue` is the playable files in the same folder, in list order,
+    /// used by Auto-preview next.
+    func togglePreview(_ url: URL, queue: [URL] = []) {
+        if previewURL == url && isPlaying {
+            stop()
+            status = "Preview stopped"
+            return
         }
-        seek(to: duration / 3)
-        schedulePreviewStop(after: seconds)
+        previewQueue = queue.isEmpty ? [url] : queue
+        startPreview(url)
+    }
+
+    /// Play a short preview snippet (whole file if short; from a third in
+    /// for long audio), then stop or auto-preview the next file.
+    func preview(_ url: URL, seconds: Double = 15) {
+        previewQueue = [url]
+        startPreview(url, seconds: seconds)
+    }
+
+    private func startPreview(_ url: URL, seconds: Double = 15) {
+        previewStopWork?.cancel()
+        previewURL = url
+        play(url, isPreview: true)
+        previewURL = url
+        guard isPlaying else { previewURL = nil; return }
+        var start: Double = 0
+        if kind(of: url) == .audio, duration > seconds * 2 {
+            start = duration / 3
+            seek(to: start)
+        }
+        let remaining = duration > 0 ? max(0.5, duration - start) : seconds
+        schedulePreviewStop(after: min(seconds, remaining))
+        status = "Previewing \(url.lastPathComponent)"
     }
 
     private func schedulePreviewStop(after seconds: Double) {
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isPlaying else { return }
-            self.stop()
-            self.status = "Preview finished"
+            guard let self, self.previewURL != nil else { return }
+            self.finishPreview()
         }
         previewStopWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    /// Preview reached its end (snippet timer or natural finish): either
+    /// roll on to the next file in the folder or stop cleanly.
+    private func finishPreview() {
+        previewStopWork?.cancel()
+        guard let current = previewURL else { return }
+        if autoPreviewNext,
+           let idx = previewQueue.firstIndex(of: current),
+           idx + 1 < previewQueue.count {
+            startPreview(previewQueue[idx + 1])
+        } else {
+            stop()
+            status = "Preview finished"
+        }
     }
 
     func togglePlayPause() {
@@ -188,7 +236,10 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    func stop() { previewStopWork?.cancel(); stopAll(); position = 0; nowPlaying = "Nothing playing" }
+    func stop() {
+        previewStopWork?.cancel(); previewURL = nil; previewQueue = []
+        stopAll(); position = 0; nowPlaying = "Nothing playing"
+    }
 
     private func stopAll() {
         player?.stop(); player = nil
@@ -228,6 +279,6 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        isPlaying = false
+        if previewURL != nil { finishPreview() } else { isPlaying = false }
     }
 }

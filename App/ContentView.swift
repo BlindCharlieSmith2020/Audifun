@@ -35,8 +35,10 @@ final class Library: ObservableObject {
     /// Imports files picked from Files, iCloud Drive, Dropbox or any other
     /// Files provider (the document picker shows every enabled location).
     /// Zip archives are extracted into Imports/<archive name>/.
-    func importFiles(_ urls: [URL]) {
+    @discardableResult
+    func importFiles(_ urls: [URL]) -> [URL] {
         var notes: [String] = []
+        var destinations: [URL] = []
         for u in urls {
             let scoped = u.startAccessingSecurityScopedResource()
             defer { if scoped { u.stopAccessingSecurityScopedResource() } }
@@ -54,6 +56,7 @@ final class Library: ObservableObject {
                 .appendingPathComponent(u.lastPathComponent))
             do {
                 try FileManager.default.copyItem(at: u, to: dest)
+                destinations.append(dest)
                 notes.append("Imported \(u.lastPathComponent)")
             } catch {
                 notes.append("Could not import \(u.lastPathComponent): \(error.localizedDescription)")
@@ -62,6 +65,7 @@ final class Library: ObservableObject {
         importStatus = notes.joined(separator: ". ")
         announce(importStatus)
         reload()
+        return destinations
     }
 
     /// Copies a whole folder (from Files/iCloud/Dropbox) into Imports/,
@@ -167,6 +171,13 @@ struct ContentView: View {
                             .accessibilityValue(String(format: "%.2f times", engine.rate))
                     }
                 }
+                Section("Settings") {
+                    Toggle("Auto-preview next", isOn: $engine.autoPreviewNext)
+                        .accessibilityHint("Automatically play next file when using the preview-play button")
+                    Text("Each audio or MIDI file has a Preview button. Tap it to hear a snippet, or the whole file if it is short. Tap again to stop.")
+                    Text(engine.soundfontURL.map { "Soundfont loaded: \($0.lastPathComponent)" }
+                         ?? "No soundfont loaded. Import an SF2 file, then tap it in the Soundfonts folder to load it for MIDI playback.")
+                }
                 Section("Batch converter") {
                     Picker("Convert to", selection: $convertFormat) {
                         ForEach(ConvertFormat.allCases) { f in Text(f.label).tag(f) }
@@ -217,7 +228,8 @@ struct ContentView: View {
                             }
                             .accessibilityLabel("Folder \(item.name)")
                         } else {
-                            FileRow(engine: engine, library: library, url: item.url)
+                            FileRow(engine: engine, library: library, url: item.url,
+                                    siblings: library.items.filter { !$0.isFolder }.map(\.url))
                         }
                     }
                 }
@@ -226,7 +238,12 @@ struct ContentView: View {
             .fileImporter(isPresented: $showingImporter,
                           allowedContentTypes: [.audio, .midi, .zip, .data],
                           allowsMultipleSelection: true) { result in
-                if case .success(let urls) = result { library.importFiles(urls) }
+                if case .success(let urls) = result {
+                    let destinations = library.importFiles(urls)
+                    if let sf = destinations.last(where: { kind(of: $0) == .soundfont }) {
+                        engine.setSoundfont(sf)
+                    }
+                }
             }
             .fileImporter(isPresented: $showingFolderImporter,
                           allowedContentTypes: [.folder],
@@ -296,63 +313,98 @@ struct FolderView: View {
                 }
                 .accessibilityLabel("Folder \(item.name)")
             } else {
-                FileRow(engine: engine, library: library, url: item.url)
+                FileRow(engine: engine, library: library, url: item.url,
+                        siblings: items.filter { !$0.isFolder }.map(\.url))
             }
         }
         .navigationTitle(folder.lastPathComponent)
     }
 }
 
-/// One library file: tap plays/loads, swipe or long-press actions give
-/// Preview snippet, Details and Quick Look.
+/// One library file: tap plays/loads; the Preview button on the row
+/// (AudioShare-style) plays a snippet, tap again stops, and with
+/// Auto-preview next on it rolls through the folder. Swipe or long-press
+/// actions give Details and Quick Look.
 struct FileRow: View {
     @ObservedObject var engine: PlayerEngine
     @ObservedObject var library: Library
     let url: URL
+    var siblings: [URL] = []
     @State var showingDetail = false
     @State var showingQuickLook = false
 
+    var isPreviewing: Bool { engine.previewURL == url && engine.isPlaying }
+    var canPreview: Bool { [.audio, .ogg, .midi].contains(kind(of: url)) }
+    var previewQueue: [URL] {
+        let playable = siblings.filter { [.audio, .ogg, .midi].contains(kind(of: $0)) }
+        return playable.contains(url) ? playable : [url]
+    }
+
     var body: some View {
-        Button(url.lastPathComponent) { activate() }
-            .accessibilityLabel("\(url.lastPathComponent), \(FilePreview.kindDescription(url))")
-            .accessibilityHint(hint)
-            .accessibilityActions {
-                Button("Preview snippet") { engine.preview(url) }
-                Button("File details") { showingDetail = true }
-                Button("Quick Look preview") { showingQuickLook = true }
-                if kind(of: url) == .archive {
-                    Button("Extract zip archive") {
-                        library.importStatus = library.extractArchive(url)
-                        library.reload()
-                    }
+        HStack {
+            Button(url.lastPathComponent) { activate() }
+                .accessibilityLabel("\(url.lastPathComponent), \(FilePreview.kindDescription(url))")
+                .accessibilityHint(hint)
+            Spacer()
+            if canPreview {
+                Button {
+                    engine.togglePreview(url, queue: previewQueue)
+                } label: {
+                    Image(systemName: isPreviewing ? "stop.circle.fill" : "play.circle")
+                        .imageScale(.large)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(isPreviewing ? "Stop preview \(url.lastPathComponent)"
+                                                  : "Preview \(url.lastPathComponent)")
+                .accessibilityHint(isPreviewing ? "Stops the preview"
+                                                 : "Plays a snippet, or the whole file if it is short")
+            }
+        }
+        .accessibilityActions {
+            if canPreview {
+                Button(isPreviewing ? "Stop preview" : "Preview snippet") {
+                    engine.togglePreview(url, queue: previewQueue)
                 }
             }
-            .contextMenu {
-                Button("Play") { activate() }
-                Button("Preview snippet") { engine.preview(url) }
-                Button("File details") { showingDetail = true }
-                Button("Quick Look preview") { showingQuickLook = true }
-                if kind(of: url) == .archive {
-                    Button("Extract zip archive") {
-                        library.importStatus = library.extractArchive(url)
-                        library.reload()
-                    }
+            Button("File details") { showingDetail = true }
+            Button("Quick Look preview") { showingQuickLook = true }
+            if kind(of: url) == .archive {
+                Button("Extract zip archive") {
+                    library.importStatus = library.extractArchive(url)
+                    library.reload()
                 }
             }
-            .sheet(isPresented: $showingDetail) {
-                FileDetailView(engine: engine, library: library, url: url)
+        }
+        .contextMenu {
+            Button("Play") { activate() }
+            if canPreview {
+                Button(isPreviewing ? "Stop preview" : "Preview snippet") {
+                    engine.togglePreview(url, queue: previewQueue)
+                }
             }
-            .sheet(isPresented: $showingQuickLook) {
-                QuickLookSheet(url: url)
-                    .accessibilityLabel("Quick Look preview of \(url.lastPathComponent)")
+            Button("File details") { showingDetail = true }
+            Button("Quick Look preview") { showingQuickLook = true }
+            if kind(of: url) == .archive {
+                Button("Extract zip archive") {
+                    library.importStatus = library.extractArchive(url)
+                    library.reload()
+                }
             }
+        }
+        .sheet(isPresented: $showingDetail) {
+            FileDetailView(engine: engine, library: library, url: url)
+        }
+        .sheet(isPresented: $showingQuickLook) {
+            QuickLookSheet(url: url)
+                .accessibilityLabel("Quick Look preview of \(url.lastPathComponent)")
+        }
     }
 
     var hint: String {
         switch kind(of: url) {
-        case .soundfont: return "Double tap to load soundfont. Actions include preview and details"
+        case .soundfont: return "Double tap to load soundfont. Actions include details"
         case .archive: return "Double tap to extract into Imports. Actions include details"
-        default: return "Double tap to play. Actions include preview snippet and details"
+        default: return "Double tap to play. Preview button plays a snippet"
         }
     }
 

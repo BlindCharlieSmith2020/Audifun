@@ -4,7 +4,7 @@ Charlie's own small iOS audio player and batch converter, built because
 Kymatica's AudioShare can't be modified. VoiceOver-first, ship-empty:
 no music, MIDI or soundfonts are bundled — Charlie imports his own files.
 
-## Features (v0.3.0)
+## Features (v0.4.0)
 
 - Plays WAV, MP3, M4A/AAC, FLAC, AIFF (AVAudioPlayer)
 - Plays OGG Vorbis (stb_vorbis decoder, public domain / MIT)
@@ -26,9 +26,14 @@ no music, MIDI or soundfonts are bundled — Charlie imports his own files.
   overwritten. Stored + deflated entries, ZIP64, CRC-32 verified,
   using Apple's Compression framework (no third-party code).
   Not supported: .rar/.7z, encrypted zips, bzip2/lzma entries.
-- File previews: every file has VoiceOver actions — Preview snippet
-  (15 seconds), File details (kind, size, modified date, duration,
-  sample rate/channels where readable), and Quick Look preview.
+- AudioShare-style preview buttons: every audio/OGG/MIDI row has a
+  labelled "Preview <filename>" button — tap plays a snippet (whole
+  file if short), tap again stops. Settings → "Auto-preview next"
+  automatically previews the next file in the folder when one finishes.
+  Importing an SF2 loads it straight away for MIDI playback.
+- File previews: every file has VoiceOver actions — Preview snippet,
+  File details (kind, size, modified date, duration, sample
+  rate/channels where readable), and Quick Look preview.
   Nested folders from imports/extractions browse recursively.
 - Share / Open-in for .mid, .ogg, .sf2, .zip and audio
 - Labelled controls: Play/Pause, Stop, Loop, Seek, Volume, Speed
