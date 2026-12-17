@@ -140,7 +140,7 @@ enum ZipExtractor {
         case 8: // deflate, streamed through Compression
             var stream = compression_stream(dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
                                             dst_size: 0,
-                                            src_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
+                                            src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!,
                                             src_size: 0, state: nil)
             guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
                 throw ZipError.corrupt("inflate init failed for \(entry.name)")
@@ -162,8 +162,8 @@ enum ZipExtractor {
                 let isLast = remaining == 0
                 let status: compression_status = input.withUnsafeBytes { raw in
                     let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
-                    stream.src_ptr = UnsafeMutablePointer(mutating: base?.advanced(by: inputOffset)
-                        ?? UnsafePointer<UInt8>(bitPattern: 1)!)
+                    stream.src_ptr = base?.advanced(by: inputOffset)
+                        ?? UnsafePointer<UInt8>(bitPattern: 1)!
                     stream.src_size = input.count - inputOffset
                     stream.dst_ptr = outBuffer
                     stream.dst_size = 1 << 18
