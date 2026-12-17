@@ -85,6 +85,9 @@ final class Library: ObservableObject {
             if url.lastPathComponent == ".DS_Store" { continue }
             paths.insert(String(url.path.dropFirst(folder.path.count + 1)))
             if paths.count % 500 == 0 { progress?(paths.count) }
+            // Cap: beyond this, tracking every path costs more memory
+            // than it saves; folder views list lazily regardless.
+            if paths.count >= 30000 { break }
         }
         return paths
     }
@@ -110,6 +113,7 @@ final class Library: ObservableObject {
                 options: [.skipsHiddenFiles]) {
                 for case let url as URL in walker {
                     if url.lastPathComponent == ".DS_Store" { continue }
+                    if current.count >= 30000 { break }
                     current.insert(String(url.path.dropFirst(root.path.count + 1)))
                     if current.count % 500 == 0 {
                         let n = current.count
@@ -225,6 +229,7 @@ struct ContentView: View {
     @State var convertSampleRate = 0
     @State var convertBitrate = 192
     @State var skipExisting = true
+    @State var libraryShown = 200
 
     var body: some View {
         NavigationStack {
@@ -265,7 +270,11 @@ struct ContentView: View {
                         .accessibilityHint("Automatically play next file when using the preview-play button")
                     Text("Each audio or MIDI file has a Preview button. Tap it to hear a snippet, or the whole file if it is short. Tap again to stop.")
                     Text(engine.soundfontURL.map { "Soundfont loaded: \($0.lastPathComponent)" }
-                         ?? "No soundfont loaded. Import an SF2 file, then tap it in the Soundfonts folder to load it for MIDI playback.")
+                         ?? "No soundfont loaded. Copy an SF2 file into the Soundfonts folder in Files, or import one, then tap Find soundfont below or tap the SF2 in the Soundfonts folder.")
+                    Button("Find soundfont in AudiFun folder") { engine.findAndLoadSoundfont() }
+                        .accessibilityHint("Searches AudiFun's folders for an SF2 soundfont and loads it for MIDI playback, announcing the result")
+                    Button("Play test tone") { engine.playTestTone() }
+                        .accessibilityHint("Plays one second of 440 hertz through the same audio path as MIDI. If you hear this but not MIDI, the problem is the soundfont or MIDI file, not the speaker")
                 }
                 Section("Batch converter") {
                     Picker("Convert to", selection: $convertFormat) {
@@ -346,7 +355,7 @@ struct ContentView: View {
                     }
                 }
                 Section("Library") {
-                    ForEach(library.items) { item in
+                    ForEach(Array(library.items.prefix(libraryShown))) { item in
                         if item.isFolder {
                             NavigationLink(item.name) {
                                 FolderView(engine: engine, library: library, folder: item.url)
@@ -354,7 +363,12 @@ struct ContentView: View {
                             .accessibilityLabel("Folder \(item.name)")
                         } else {
                             FileRow(engine: engine, library: library, url: item.url,
-                                    siblings: library.items.filter { !$0.isFolder }.map(\.url))
+                                    previewQueue: libraryPreviewQueue)
+                        }
+                    }
+                    if library.items.count > libraryShown {
+                        Button("Show more files. Showing \(libraryShown) of \(library.items.count)") {
+                            libraryShown += 500
                         }
                     }
                 }
@@ -407,6 +421,10 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    var libraryPreviewQueue: [URL] {
+        library.items.filter { !$0.isFolder && [.audio, .ogg, .midi].contains(kind(of: $0.url)) }.map(\.url)
     }
 
     func startConversion(_ urls: [URL]) {
@@ -514,31 +532,67 @@ struct FolderView: View {
     @ObservedObject var engine: PlayerEngine
     @ObservedObject var library: Library
     let folder: URL
-    @State var refreshToken = 0
-    var items: [LibraryItem] {
-        _ = refreshToken // re-read the folder when this changes
-        let urls = (try? FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
-        return urls.map { u in
-            LibraryItem(url: u, isFolder: (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false)
-        }.sorted { ($0.isFolder ? 0 : 1, $0.name.lowercased()) < ($1.isFolder ? 0 : 1, $1.name.lowercased()) }
+    // Cached + paginated: a folder with thousands of sounds used to
+    // re-list, re-sort and build every row (each recomputing its
+    // preview queue over all siblings) on every view update, which
+    // could hang or crash the LiveContainer guest. Now the listing
+    // is read once per appearance/foreground and rows render in
+    // pages of 200, with a Show more button.
+    @State var items: [LibraryItem] = []
+    @State var shown = 200
+    @State var loaded = false
+
+    var previewQueue: [URL] {
+        items.filter { !$0.isFolder && [.audio, .ogg, .midi].contains(kind(of: $0.url)) }.map(\.url)
     }
+
     var body: some View {
-        List(items) { item in
-            if item.isFolder {
-                NavigationLink(item.name) {
-                    FolderView(engine: engine, library: library, folder: item.url)
+        List {
+            if !loaded {
+                Text("Loading folder…")
+                    .accessibilityLabel("Loading folder \(folder.lastPathComponent)")
+            }
+            ForEach(Array(items.prefix(shown))) { item in
+                if item.isFolder {
+                    NavigationLink(item.name) {
+                        FolderView(engine: engine, library: library, folder: item.url)
+                    }
+                    .accessibilityLabel("Folder \(item.name)")
+                } else {
+                    FileRow(engine: engine, library: library, url: item.url,
+                            previewQueue: previewQueue)
                 }
-                .accessibilityLabel("Folder \(item.name)")
-            } else {
-                FileRow(engine: engine, library: library, url: item.url,
-                        siblings: items.filter { !$0.isFolder }.map(\.url))
+            }
+            if items.count > shown {
+                Button("Show more files. Showing \(shown) of \(items.count)") {
+                    shown += 500
+                }
+                .accessibilityHint("Shows the next 500 files in this folder")
+            }
+            if loaded && !items.isEmpty {
+                Text("\(items.count) items in \(folder.lastPathComponent)")
+                    .font(.caption)
             }
         }
         .navigationTitle(folder.lastPathComponent)
-        .onAppear { refreshToken += 1 }
+        .onAppear { load() }
         .onChange(of: scenePhase) { phase in
-            if phase == .active { refreshToken += 1 }
+            if phase == .active { load() }
+        }
+    }
+
+    func load() {
+        let target = folder
+        DispatchQueue.global(qos: .userInitiated).async {
+            let urls = (try? FileManager.default.contentsOfDirectory(
+                at: target, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+            let mapped = urls.map { u in
+                LibraryItem(url: u, isFolder: (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false)
+            }.sorted { ($0.isFolder ? 0 : 1, $0.name.lowercased()) < ($1.isFolder ? 0 : 1, $1.name.lowercased()) }
+            DispatchQueue.main.async {
+                items = mapped
+                loaded = true
+            }
         }
     }
 }
@@ -551,16 +605,13 @@ struct FileRow: View {
     @ObservedObject var engine: PlayerEngine
     @ObservedObject var library: Library
     let url: URL
-    var siblings: [URL] = []
+    var previewQueue: [URL] = []
     @State var showingDetail = false
     @State var showingQuickLook = false
 
     var isPreviewing: Bool { engine.previewURL == url && engine.isPlaying }
     var canPreview: Bool { [.audio, .ogg, .midi].contains(kind(of: url)) }
-    var previewQueue: [URL] {
-        let playable = siblings.filter { [.audio, .ogg, .midi].contains(kind(of: $0)) }
-        return playable.contains(url) ? playable : [url]
-    }
+    var queue: [URL] { previewQueue.contains(url) ? previewQueue : [url] }
 
     var body: some View {
         HStack {
@@ -570,7 +621,7 @@ struct FileRow: View {
             Spacer()
             if canPreview {
                 Button {
-                    engine.togglePreview(url, queue: previewQueue)
+                    engine.togglePreview(url, queue: queue)
                 } label: {
                     Image(systemName: isPreviewing ? "stop.circle.fill" : "play.circle")
                         .imageScale(.large)
@@ -585,7 +636,7 @@ struct FileRow: View {
         .accessibilityActions {
             if canPreview {
                 Button(isPreviewing ? "Stop preview" : "Preview snippet") {
-                    engine.togglePreview(url, queue: previewQueue)
+                    engine.togglePreview(url, queue: queue)
                 }
             }
             Button("File details") { showingDetail = true }
@@ -600,7 +651,7 @@ struct FileRow: View {
             Button("Play") { activate() }
             if canPreview {
                 Button(isPreviewing ? "Stop preview" : "Preview snippet") {
-                    engine.togglePreview(url, queue: previewQueue)
+                    engine.togglePreview(url, queue: queue)
                 }
             }
             Button("File details") { showingDetail = true }

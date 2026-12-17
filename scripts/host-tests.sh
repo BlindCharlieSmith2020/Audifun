@@ -8,6 +8,8 @@ if command -v swiftc >/dev/null 2>&1; then
   /tmp/audifun-convert-test
   swiftc -O -o /tmp/audifun-zip-test App/ZipSafety.swift Tests/zip/main.swift
   /tmp/audifun-zip-test
+  swiftc -O -o /tmp/audifun-midi-test App/MidiInfo.swift Tests/midi/main.swift
+  /tmp/audifun-midi-test
 else
   echo "swiftc not found, skipping convert-plan tests"
 fi

@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import UIKit
 import COgg
 
 enum TrackKind { case audio, ogg, midi, soundfont, archive, other }
@@ -42,34 +43,154 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var oggStart: Date?
     private var oggOffset: Double = 0
     private var sequencer: AVAudioSequencer?
-    private var samplers: [AVAudioUnitSampler] = []
+    private var samplers: [Int: AVAudioUnitSampler] = [:]
     private var midiStart: Date?
     private var timer: Timer?
-    private(set) var soundfontURL: URL?
+    @Published private(set) var soundfontURL: URL?
+    private var testToneNode: AVAudioPlayerNode?
 
     override init() {
         super.init()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         try? AVAudioSession.sharedInstance().setActive(true)
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+        restoreSoundfont()
+    }
+
+    func announce(_ message: String) {
+        guard !message.isEmpty else { return }
+        DispatchQueue.main.async {
+            UIAccessibility.post(notification: .announcement, argument: message)
+        }
+    }
+
+    private var documentsURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    /// The loaded soundfont used to live only in memory: quit AudiFun
+    /// (or let LiveContainer restart the guest) and MIDI preview went
+    /// silent with only an unspoken status line explaining why.
+    /// Persist its path relative to Documents, and on launch fall
+    /// back to auto-discovering an SF2 already in the library, which
+    /// also covers soundfonts copied in through the Files app.
+    private func restoreSoundfont() {
+        if let rel = UserDefaults.standard.string(forKey: "soundfontRelativePath") {
+            let url = documentsURL.appendingPathComponent(rel)
+            if FileManager.default.fileExists(atPath: url.path) {
+                soundfontURL = url
+                status = "Soundfont loaded: \(url.lastPathComponent)"
+                return
+            }
+        }
+        if let found = discoverSoundfont() {
+            soundfontURL = found
+            persistSoundfont(found)
+            status = "Soundfont loaded: \(found.lastPathComponent)"
+        }
+    }
+
+    private func persistSoundfont(_ url: URL) {
+        let docs = documentsURL.path
+        if url.path.hasPrefix(docs + "/") {
+            UserDefaults.standard.set(String(url.path.dropFirst(docs.count + 1)),
+                                      forKey: "soundfontRelativePath")
+        }
+    }
+
+    /// First SF2/DLS in Documents, preferring the Soundfonts folder.
+    func discoverSoundfont() -> URL? {
+        let fm = FileManager.default
+        let roots = [documentsURL.appendingPathComponent("Soundfonts"), documentsURL]
+        for root in roots {
+            guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: nil,
+                                             options: [.skipsHiddenFiles]) else { continue }
+            var found: [URL] = []
+            for case let url as URL in walker where kind(of: url) == .soundfont {
+                found.append(url)
+            }
+            if let first = found.sorted(by: { $0.path < $1.path }).first { return first }
+        }
+        return nil
+    }
+
+    /// Settings button: find and load a soundfont already in AudiFun.
+    func findAndLoadSoundfont() {
+        if let found = discoverSoundfont() {
+            setSoundfont(found)
+        } else {
+            status = "No soundfont found in AudiFun. Copy an SF2 file into the Soundfonts folder in Files, or import one, then try again."
+            announce(status)
+        }
+    }
+
+    private func activateAudioSession() {
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        try? AVAudioSession.sharedInstance().setActive(true)
+    }
+
+    /// Settings button: one second of 440 Hz through the same engine
+    /// and audio session MIDI uses, so silence can be split into
+    /// "no audio out at all" versus "MIDI/soundfont problem".
+    func playTestTone() {
+        stopAll()
+        activateAudioSession()
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44100) else {
+            status = "Test tone failed: could not create audio buffer"
+            announce(status); return
+        }
+        buffer.frameLength = 44100
+        let samples = buffer.floatChannelData![0]
+        for i in 0..<44100 {
+            let fade = min(1.0, Double(min(i, 44100 - i)) / 4410.0)
+            samples[i] = Float(0.3 * fade * sin(2.0 * Double.pi * 440.0 * Double(i) / 44100.0))
+        }
+        let node = AVAudioPlayerNode()
+        testToneNode = node
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: format)
+        engine.mainMixerNode.outputVolume = volume
+        do {
+            try engine.start()
+            node.scheduleBuffer(buffer, at: nil,
+                                 completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.isPlaying = false
+                    self?.status = "Test tone finished"
+                    self?.announce("Test tone finished")
+                }
+            }
+            node.play()
+            isPlaying = true
+            nowPlaying = "Test tone, 440 hertz"
+            status = "Playing test tone"
+            announce(status)
+        } catch {
+            status = "Test tone failed: \(error.localizedDescription)"
+            announce(status)
+        }
     }
 
     func setSoundfont(_ url: URL) {
         soundfontURL = url
-        status = "Soundfont set: \(url.lastPathComponent)"
+        persistSoundfont(url)
+        status = "Soundfont loaded: \(url.lastPathComponent). MIDI files will play through it."
+        announce(status)
     }
 
     func play(_ url: URL, isPreview: Bool = false) {
         if !isPreview { previewURL = nil; previewQueue = []; previewStopWork?.cancel() }
         stopAll()
+        activateAudioSession()
         nowPlaying = url.lastPathComponent
         switch kind(of: url) {
         case .audio: playAudio(url)
         case .ogg: playOgg(url)
         case .midi: playMidi(url)
         case .soundfont: setSoundfont(url); nowPlaying = "Soundfont loaded"
-        case .archive: status = "Zip archive. Use Extract to unzip it into Imports"
-        case .other: status = "Unsupported file type"
+        case .archive: status = "Zip archive. Use Extract to unzip it into Imports"; announce(status)
+        case .other: status = "Unsupported file type: \(url.lastPathComponent)"; announce(status)
         }
     }
 
@@ -82,13 +203,13 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
             applyVolume(); applyRate()
             duration = player?.duration ?? 0
             player?.play(); isPlaying = true
-        } catch { status = "Could not play: \(error.localizedDescription)" }
+        } catch { status = "Could not play \(url.lastPathComponent): \(error.localizedDescription)"; announce(status) }
     }
 
     private func playOgg(_ url: URL) {
         var ch: Int32 = 0, sr: Int32 = 0, frames: Int = 0
         guard let raw = cp_decode_ogg(url.path, &ch, &sr, &frames), frames > 0 else {
-            status = "Could not decode OGG file"; return
+            status = "Could not decode OGG file \(url.lastPathComponent)"; announce(status); return
         }
         defer { cp_free(raw) }
         guard let fmt = AVAudioFormat(standardFormatWithSampleRate: Double(sr), channels: AVAudioChannelCount(ch)),
@@ -135,32 +256,105 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private func playMidi(_ url: URL) {
-        guard let sf = soundfontURL else {
-            status = "Import an SF2 soundfont first, then play the MIDI file"; return
+        // Auto-discover before giving up: covers SF2s copied in via
+        // Files and any session where the loaded state was lost.
+        if soundfontURL == nil || !FileManager.default.fileExists(atPath: soundfontURL!.path) {
+            if let found = discoverSoundfont() {
+                soundfontURL = found
+                persistSoundfont(found)
+            }
         }
-        samplers = (0..<16).map { _ in AVAudioUnitSampler() }
-        for s in samplers {
-            engine.attach(s)
-            engine.connect(s, to: engine.mainMixerNode, format: nil)
+        guard let sf = soundfontURL else {
+            status = "No soundfont loaded, so \(url.lastPathComponent) cannot play. Copy an SF2 file into AudiFun's Soundfonts folder in Files, or import one, then tap it in the Soundfonts folder to load it. Settings shows whether a soundfont is loaded."
+            announce(status)
+            return
+        }
+        // Validate the SF2 header so a truncated or wrong file fails
+        // loudly instead of as silence.
+        if let handle = try? FileHandle(forReadingFrom: sf) {
+            let head = handle.readData(ofLength: 12)
+            try? handle.close()
+            let riff = head.count >= 12
+                && Array(head[0..<4]) == Array("RIFF".utf8)
+                && Array(head[8..<12]) == Array("sfbk".utf8)
+            let dls = sf.pathExtension.lowercased() == "dls"
+            if !riff && !dls {
+                status = "Soundfont \(sf.lastPathComponent) does not look like a valid SF2 file. Load a different soundfont in the Soundfonts folder."
+                announce(status)
+                return
+            }
+        }
+        let info = MidiInfo.scan(url)
+        // Only instantiate/load samplers for channels the file uses.
+        // Loading a large SF2 (Arachno-class banks are ~150 MB) into
+        // all 16 samplers multiplies memory and can fail or get the
+        // guest killed; a typical MIDI uses 3-5 channels.
+        let usedChannels = Array(Set(info.trackChannels.compactMap { $0 })).sorted()
+        let channels = usedChannels.isEmpty ? [0] : usedChannels
+        samplers = [:]
+        for channel in channels {
+            let sampler = AVAudioUnitSampler()
+            samplers[channel] = sampler
+            engine.attach(sampler)
+            engine.connect(sampler, to: engine.mainMixerNode, format: nil)
         }
         engine.mainMixerNode.outputVolume = volume
-        // Load GM presets: melodic bank 0x79, percussion 0x78 on channel 10.
-        for (i, s) in samplers.enumerated() {
-            let bank: UInt8 = i == 9 ? 0x78 : 0x79
-            try? s.loadSoundBankInstrument(at: sf, program: 0, bankMSB: bank, bankLSB: 0)
+        var loadedPresets = 0
+        var firstLoadError: String?
+        for channel in channels {
+            guard let sampler = samplers[channel] else { continue }
+            let program = UInt8(clamping: info.channelPrograms[channel] ?? 0)
+            // GM melodic/percussion bank selectors, then plain bank 0
+            // for SF2s that only expose presets there, then program 0.
+            let attempts: [(UInt8, UInt8)] = channel == 9
+                ? [(0x78, program), (0x78, 0), (0, program)]
+                : [(0x79, program), (0, program), (0x79, 0), (0, 0)]
+            var loaded = false
+            for (bank, prog) in attempts {
+                do {
+                    try sampler.loadSoundBankInstrument(at: sf, program: prog,
+                                                        bankMSB: bank, bankLSB: 0)
+                    loaded = true
+                    break
+                } catch {
+                    if firstLoadError == nil { firstLoadError = error.localizedDescription }
+                }
+            }
+            if loaded { loadedPresets += 1 }
+        }
+        if loadedPresets == 0 {
+            status = "Could not load any instruments from soundfont \(sf.lastPathComponent)\(firstLoadError.map { ": \($0)" } ?? ""). Try a different SF2 file."
+            announce(status)
+            return
         }
         let seq = AVAudioSequencer(audioEngine: engine)
         do {
             try seq.load(from: url, options: [])
             for (i, track) in seq.tracks.enumerated() {
-                track.destinationAudioUnit = samplers[min(i, 15)]
+                // Route by the track's MIDI channel, not track index:
+                // conductor tracks have no channel, drum tracks must
+                // reach the percussion sampler.
+                let channel = (i < info.trackChannels.count ? info.trackChannels[i] : nil) ?? channels[0]
+                track.destinationAudioUnit = samplers[channel] ?? samplers[channels[0]]
             }
             seq.rate = rate
+            seq.currentPositionInSeconds = 0
+            seq.prepareToPlay()
             try engine.start()
             duration = seq.tracks.map { $0.lengthInSeconds }.max() ?? 0
             try seq.start()
-            sequencer = seq; midiStart = Date(); isPlaying = true
-        } catch { status = "MIDI error: \(error.localizedDescription)" }
+            sequencer = seq; midiStart = Date(); isPlaying = seq.isPlaying
+            if isPlaying {
+                status = "Playing MIDI \(url.lastPathComponent) through soundfont \(sf.lastPathComponent)"
+                announce(status)
+            } else {
+                status = "MIDI \(url.lastPathComponent) did not start. Soundfont \(sf.lastPathComponent) is loaded. Try Play again, or the test tone in Settings."
+                announce(status)
+            }
+        } catch {
+            status = "MIDI error playing \(url.lastPathComponent): \(error.localizedDescription)"
+            announce(status)
+        }
     }
 
     private var previewStopWork: DispatchWorkItem?
@@ -171,7 +365,7 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func togglePreview(_ url: URL, queue: [URL] = []) {
         if previewURL == url && isPlaying {
             stop()
-            status = "Preview stopped"
+            status = "Preview stopped"; announce(status)
             return
         }
         previewQueue = queue.isEmpty ? [url] : queue
@@ -198,7 +392,10 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
         let remaining = duration > 0 ? max(0.5, duration - start) : seconds
         schedulePreviewStop(after: min(seconds, remaining))
-        status = "Previewing \(url.lastPathComponent)"
+        if kind(of: url) != .midi {
+            status = "Previewing \(url.lastPathComponent)"
+            announce(status)
+        }
     }
 
     private func schedulePreviewStop(after seconds: Double) {
@@ -221,7 +418,7 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
             startPreview(previewQueue[idx + 1])
         } else {
             stop()
-            status = "Preview finished"
+            status = "Preview finished"; announce(status)
         }
     }
 
@@ -244,9 +441,10 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private func stopAll() {
         player?.stop(); player = nil
         oggNode?.stop(); oggNode = nil; oggBuffer = nil
+        if let node = testToneNode { node.stop(); engine.detach(node); testToneNode = nil }
         sequencer?.stop(); sequencer = nil
-        for s in samplers { engine.detach(s) }
-        samplers = []
+        for s in samplers.values { engine.detach(s) }
+        samplers = [:]
         if engine.isRunning { engine.stop() }
         isPlaying = false; position = 0
     }
