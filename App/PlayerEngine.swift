@@ -106,7 +106,14 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         try? engine.start()
         let startFrame = AVAudioFramePosition(offset * buf.format.sampleRate)
         let count = AVAudioFrameCount(max(0, Int64(buf.frameLength) - startFrame))
-        node.scheduleSegment(buf, startingFrame: startFrame, frameCount: count, at: nil,
+        guard count > 0,
+              let segment = AVAudioPCMBuffer(pcmFormat: buf.format, frameCapacity: count),
+              let src = buf.floatChannelData, let dst = segment.floatChannelData else { return }
+        segment.frameLength = count
+        for c in 0..<Int(buf.format.channelCount) {
+            dst[c].update(from: src[c].advanced(by: Int(startFrame)), count: Int(count))
+        }
+        node.scheduleBuffer(segment, at: nil,
                              completionCallbackType: .dataPlayedBack) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, self.isPlaying else { return }

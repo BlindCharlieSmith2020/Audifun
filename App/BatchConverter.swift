@@ -118,8 +118,7 @@ final class BatchConverter: ObservableObject {
                     AVNumberOfChannelsKey: channels,
                     AVLinearPCMBitDepthKey: 16,
                     AVLinearPCMIsFloatKey: false,
-                    AVLinearPCMIsBigEndianKey: false,
-                    AVLinearPCMIsNonInterleavedKey: false]
+                    AVLinearPCMIsBigEndianKey: false]
         case .m4a:
             return [AVFormatIDKey: kAudioFormatMPEG4AAC,
                     AVSampleRateKey: sampleRate,
