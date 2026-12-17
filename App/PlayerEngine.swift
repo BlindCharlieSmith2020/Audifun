@@ -44,7 +44,20 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var oggOffset: Double = 0
     private var sequencer: AVAudioSequencer?
     private var samplers: [Int: AVAudioUnitSampler] = [:]
+    /// Loaded instruments kept between previews, keyed by
+    /// channel-program for the current soundfont. Reloading a large
+    /// bank (Arachno-class, ~150 MB) into fresh samplers on every
+    /// preview tap blocks the main thread for seconds, during which
+    /// VoiceOver announcements cannot speak — MIDI preview appeared
+    /// to say and do nothing. Cached samplers stay attached to the
+    /// engine; only the sequencer is rebuilt per file.
+    private var samplerCache: [String: AVAudioUnitSampler] = [:]
+    private var cachedSoundfontPath: String?
     private var midiStart: Date?
+    /// True between a MIDI preview tap and playback starting, while
+    /// the announcement speaks and instruments load.
+    @Published private(set) var isLoadingMidi = false
+    private var midiLoadGeneration = 0
     private var timer: Timer?
     @Published private(set) var soundfontURL: URL?
     private var testToneNode: AVAudioPlayerNode?
@@ -181,6 +194,26 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func play(_ url: URL, isPreview: Bool = false) {
         if !isPreview { previewURL = nil; previewQueue = []; previewStopWork?.cancel() }
+        // Direct MIDI play announces before the blocking soundfont
+        // load, same as preview. Preview already announced and
+        // delayed in startPreview, so it goes straight through.
+        if kind(of: url) == .midi && !isPreview {
+            status = "Loading MIDI \(url.lastPathComponent). Loading soundfont, please wait"
+            announce(status)
+            isLoadingMidi = true
+            midiLoadGeneration += 1
+            let generation = midiLoadGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, self.midiLoadGeneration == generation else { return }
+                self.isLoadingMidi = false
+                self.playNow(url, isPreview: false)
+            }
+            return
+        }
+        playNow(url, isPreview: isPreview)
+    }
+
+    private func playNow(_ url: URL, isPreview: Bool) {
         stopAll()
         activateAudioSession()
         nowPlaying = url.lastPathComponent
@@ -291,19 +324,29 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         // guest killed; a typical MIDI uses 3-5 channels.
         let usedChannels = Array(Set(info.trackChannels.compactMap { $0 })).sorted()
         let channels = usedChannels.isEmpty ? [0] : usedChannels
-        samplers = [:]
-        for channel in channels {
-            let sampler = AVAudioUnitSampler()
-            samplers[channel] = sampler
-            engine.attach(sampler)
-            engine.connect(sampler, to: engine.mainMixerNode, format: nil)
+        // A different soundfont invalidates every cached instrument.
+        if cachedSoundfontPath != sf.path {
+            for sampler in samplerCache.values { engine.detach(sampler) }
+            samplerCache = [:]
+            cachedSoundfontPath = sf.path
         }
+        samplers = [:]
         engine.mainMixerNode.outputVolume = volume
         var loadedPresets = 0
         var firstLoadError: String?
         for channel in channels {
-            guard let sampler = samplers[channel] else { continue }
             let program = UInt8(clamping: info.channelPrograms[channel] ?? 0)
+            let cacheKey = "\(channel)-\(program)"
+            if let cached = samplerCache[cacheKey] {
+                samplers[channel] = cached
+                loadedPresets += 1
+                continue
+            }
+            let sampler = AVAudioUnitSampler()
+            sampler.masterGain = 0
+            engine.attach(sampler)
+            engine.connect(sampler, to: engine.mainMixerNode, format: nil)
+            samplers[channel] = sampler
             // GM melodic/percussion bank selectors, then plain bank 0
             // for SF2s that only expose presets there, then program 0.
             let attempts: [(bank: UInt8, prog: UInt8)] = channel == 9
@@ -321,7 +364,13 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
                     if firstLoadError == nil { firstLoadError = error.localizedDescription }
                 }
             }
-            if loaded { loadedPresets += 1 }
+            if loaded {
+                loadedPresets += 1
+                samplerCache[cacheKey] = sampler
+            } else {
+                engine.detach(sampler)
+                samplers[channel] = nil
+            }
         }
         if loadedPresets == 0 {
             status = "Could not load any instruments from soundfont \(sf.lastPathComponent)\(firstLoadError.map { ": \($0)" } ?? ""). Try a different SF2 file."
@@ -341,12 +390,13 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
             seq.rate = rate
             seq.currentPositionInSeconds = 0
             seq.prepareToPlay()
+            engine.prepare()
             try engine.start()
             duration = seq.tracks.map { $0.lengthInSeconds }.max() ?? 0
             try seq.start()
             sequencer = seq; midiStart = Date(); isPlaying = seq.isPlaying
             if isPlaying {
-                status = "Playing MIDI \(url.lastPathComponent) through soundfont \(sf.lastPathComponent)"
+                status = "Playing MIDI \(url.lastPathComponent) through soundfont \(sf.lastPathComponent), \(loadedPresets) instrument\(loadedPresets == 1 ? "" : "s") loaded"
                 announce(status)
             } else {
                 status = "MIDI \(url.lastPathComponent) did not start. Soundfont \(sf.lastPathComponent) is loaded. Try Play again, or the test tone in Settings."
@@ -364,7 +414,7 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     /// `queue` is the playable files in the same folder, in list order,
     /// used by Auto-preview next.
     func togglePreview(_ url: URL, queue: [URL] = []) {
-        if previewURL == url && isPlaying {
+        if previewURL == url && (isPlaying || isLoadingMidi) {
             stop()
             status = "Preview stopped"; announce(status)
             return
@@ -383,6 +433,34 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private func startPreview(_ url: URL, seconds: Double = 15) {
         previewStopWork?.cancel()
         previewURL = url
+        // Announce first, for every kind including MIDI. Previously
+        // MIDI was excluded here and relied on playMidi's later
+        // announcement, but loading a large soundfont blocks the
+        // main thread, so that announcement could be delayed past
+        // usefulness or never heard — wav said "Previewing", MIDI
+        // said nothing.
+        if kind(of: url) == .midi {
+            status = "Previewing \(url.lastPathComponent). Loading soundfont, please wait"
+            announce(status)
+            isLoadingMidi = true
+            midiLoadGeneration += 1
+            let generation = midiLoadGeneration
+            // Give VoiceOver a moment to speak before the synchronous
+            // instrument load blocks the main thread.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, self.midiLoadGeneration == generation,
+                      self.previewURL == url else { return }
+                self.play(url, isPreview: true)
+                self.previewURL = url
+                self.isLoadingMidi = false
+                guard self.isPlaying else { self.previewURL = nil; return }
+                let remaining = self.duration > 0 ? max(0.5, self.duration) : seconds
+                self.schedulePreviewStop(after: min(seconds, remaining))
+            }
+            return
+        }
+        status = "Previewing \(url.lastPathComponent)"
+        announce(status)
         play(url, isPreview: true)
         previewURL = url
         guard isPlaying else { previewURL = nil; return }
@@ -393,10 +471,6 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
         let remaining = duration > 0 ? max(0.5, duration - start) : seconds
         schedulePreviewStop(after: min(seconds, remaining))
-        if kind(of: url) != .midi {
-            status = "Previewing \(url.lastPathComponent)"
-            announce(status)
-        }
     }
 
     private func schedulePreviewStop(after seconds: Double) {
@@ -436,6 +510,7 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func stop() {
         previewStopWork?.cancel(); previewURL = nil; previewQueue = []
+        midiLoadGeneration += 1; isLoadingMidi = false
         stopAll(); position = 0; nowPlaying = "Nothing playing"
     }
 
@@ -444,7 +519,8 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         oggNode?.stop(); oggNode = nil; oggBuffer = nil
         if let node = testToneNode { node.stop(); engine.detach(node); testToneNode = nil }
         sequencer?.stop(); sequencer = nil
-        for s in samplers.values { engine.detach(s) }
+        // Samplers stay attached in samplerCache so the next MIDI
+        // preview does not reload the whole soundfont.
         samplers = [:]
         if engine.isRunning { engine.stop() }
         isPlaying = false; position = 0
@@ -465,7 +541,22 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private func tick() {
         if let p = player { position = p.currentTime; isPlaying = p.isPlaying }
         else if oggNode != nil && isPlaying { position = currentOggPosition() }
-        else if let s = sequencer { position = s.currentPositionInSeconds }
+        else if let s = sequencer {
+            position = s.currentPositionInSeconds
+            // Natural MIDI end: announce it like audio previews do,
+            // instead of leaving isPlaying/preview state stale until
+            // the snippet timer eventually fires.
+            if isPlaying, let start = midiStart,
+               Date().timeIntervalSince(start) > 1.5,
+               duration > 0, !s.isPlaying,
+               position >= duration - 0.5 {
+                if previewURL != nil { finishPreview() }
+                else {
+                    isPlaying = false
+                    status = "MIDI finished"; announce(status)
+                }
+            }
+        }
     }
 
     private func applyVolume() {
