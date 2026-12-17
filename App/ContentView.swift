@@ -18,25 +18,147 @@ final class Library: ObservableObject {
     @Published var importProgressText: String = ""
     @Published var importCurrentFile: String = ""
     @Published var importLog: [String] = []
+    @Published var scanStatus: String = ""
+    @Published var scanningFiles = false
+    var knownPaths: Set<String> = []
     var importCancelFlag = ImportCancelFlag()
     var lastAnnouncedPercent = -1
 
     init() {
         folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         // Seed friendly folders so Files browsing is organised from day one.
+        // AudiFun's library IS its Documents folder, and Info.plist sets
+        // UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace, so a
+        // real (AltStore) install shows as Files -> On My iPhone -> AudiFun
+        // with these folders inside, like AudioShare. As a LiveContainer
+        // guest there is no AudiFun entry in Files (iOS only lists real
+        // installs); the same Documents folder then lives inside
+        // LiveContainer's own Files folder, under Data/Application/<UUID>/
+        // Documents. The marker file below makes that folder recognisable.
         for name in ["Music", "MIDI", "Soundfonts", "Sounds", "Converted", "Imports"] {
             try? FileManager.default.createDirectory(at: folder.appendingPathComponent(name),
                                                      withIntermediateDirectories: true)
+        }
+        let marker = folder.appendingPathComponent("AUDIFUN - copy files and folders here.txt")
+        if !FileManager.default.fileExists(atPath: marker.path) {
+            let text = """
+            This is AudiFun's Documents folder.
+
+            Copy audio, MIDI, OGG, SF2, zip files or whole folders in here
+            (or into Music, MIDI, Soundfonts, Sounds or Imports), then open
+            AudiFun. It rescans this folder every time it comes to the
+            foreground and announces anything new it finds. Zip archives
+            copied here are extracted into Imports automatically.
+
+            Real install: Files -> On My iPhone -> AudiFun.
+            LiveContainer guest: Files -> On My iPhone -> LiveContainer ->
+            Data -> Application -> (the folder containing this file) ->
+            Documents. AudiFun itself does not get its own Files entry as a
+            guest; only real installs do.
+            """
+            try? text.write(to: marker, atomically: true, encoding: .utf8)
         }
         reload()
     }
 
     func reload() {
+        reloadItems()
+        knownPaths = recursiveRelativePaths()
+    }
+
+    func reloadItems() {
         let urls = (try? FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
         items = urls.map { u in
             LibraryItem(url: u, isFolder: (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false)
         }.sorted { ($0.isFolder ? 0 : 1, $0.name.lowercased()) < ($1.isFolder ? 0 : 1, $1.name.lowercased()) }
+    }
+
+    /// Every file and folder under Documents, as relative paths.
+    /// Used to spot items Charlie copied in through the Files app.
+    func recursiveRelativePaths(progress: ((Int) -> Void)? = nil) -> Set<String> {
+        var paths: Set<String> = []
+        guard let walker = FileManager.default.enumerator(
+            at: folder, includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]) else { return paths }
+        for case let url as URL in walker {
+            if url.lastPathComponent == ".DS_Store" { continue }
+            paths.insert(String(url.path.dropFirst(folder.path.count + 1)))
+            if paths.count % 500 == 0 { progress?(paths.count) }
+        }
+        return paths
+    }
+
+    /// Rescan Documents for items copied in via the Files app.
+    /// Runs on every return to the foreground and from the
+    /// "Check for files copied in Files" button. Announces progress
+    /// while scanning a big library and a summary of anything new;
+    /// newly copied zip archives are extracted into Imports with the
+    /// usual import progress.
+    func rescanFromFiles(manual: Bool = false) {
+        guard !scanningFiles, !importRunning else { return }
+        scanningFiles = true
+        scanStatus = "Checking AudiFun folder for files copied in Files…"
+        if manual { announce(scanStatus) }
+        let root = folder
+        let known = knownPaths
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            var current: Set<String> = []
+            if let walker = FileManager.default.enumerator(
+                at: root, includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]) {
+                for case let url as URL in walker {
+                    if url.lastPathComponent == ".DS_Store" { continue }
+                    current.insert(String(url.path.dropFirst(root.path.count + 1)))
+                    if current.count % 500 == 0 {
+                        let n = current.count
+                        DispatchQueue.main.async {
+                            self.scanStatus = "Checking AudiFun folder: \(n) items found so far…"
+                        }
+                    }
+                }
+            }
+            let newPaths = current.subtracting(known).sorted()
+            DispatchQueue.main.async {
+                self.scanningFiles = false
+                self.knownPaths = current
+                self.reloadItems()
+                if newPaths.isEmpty {
+                    self.scanStatus = "Checked AudiFun folder: \(current.count) items, nothing new copied in Files."
+                    if manual { self.announce(self.scanStatus) }
+                    return
+                }
+                let topLevel = newPaths.filter { !$0.contains("/") }
+                let names = (topLevel.isEmpty ? newPaths : topLevel)
+                    .prefix(5).map { ($0 as NSString).lastPathComponent }
+                var summary = "Found \(newPaths.count) new item\(newPaths.count == 1 ? "" : "s") copied in Files: \(names.joined(separator: ", "))"
+                if names.count < topLevel.count { summary += ", and more" }
+                summary += ". Library updated."
+                self.scanStatus = summary
+                self.announce(summary)
+                self.logImport(summary)
+                // Zips copied in through Files extract automatically,
+                // with the normal spoken import progress.
+                let zips = newPaths
+                    .filter { $0.lowercased().hasSuffix(".zip") }
+                    .map { root.appendingPathComponent($0) }
+                    .filter { FileManager.default.fileExists(atPath: $0.path) }
+                if !zips.isEmpty {
+                    self.announce("Extracting \(zips.count) zip archive\(zips.count == 1 ? "" : "s") copied in Files into Imports.")
+                    self.importFilesAsync(zips) { [weak self] _ in
+                        self?.knownPaths = self?.recursiveRelativePaths() ?? []
+                        self?.reloadItems()
+                    }
+                }
+            }
+        }
+    }
+
+    func copyDocumentsPath() {
+        UIPasteboard.general.string = folder.path
+        announce("AudiFun Documents path copied: \(folder.path)")
+        scanStatus = "Documents path copied: \(folder.path)"
     }
 
     /// Import every file sitting beside a chosen file, if the picker
@@ -92,6 +214,7 @@ final class Library: ObservableObject {
 }
 
 struct ContentView: View {
+    @Environment(\.scenePhase) var scenePhase
     @StateObject var engine = PlayerEngine()
     @StateObject var library = Library()
     @StateObject var converter = BatchConverter()
@@ -209,6 +332,19 @@ struct ContentView: View {
                     }
                     Text("Dropbox: install the Dropbox app, sign in, then enable Dropbox in Files under Browse, More, Edit. It then appears as a location in the import picker. No separate AudiFun Dropbox login is needed.")
                 }
+                Section("Files app") {
+                    Text("AudiFun shows in the Files app like AudioShare when it is a real install: Files, On My iPhone, AudiFun. Copy files or whole folders in there, then come back here. AudiFun rescans its folder every time it returns to the foreground and announces anything new. Zip archives copied in are extracted into Imports automatically.")
+                    Text("In LiveContainer, AudiFun is a guest, so iOS gives it no AudiFun entry of its own in Files. Its folder is inside LiveContainer instead: Files, On My iPhone, LiveContainer, Data, Application, then the folder that contains Documents with a file called AUDIFUN - copy files and folders here. Copy into that Documents folder, or into its Music, MIDI, Soundfonts, Sounds or Imports folders.")
+                    Button("Check for files copied in Files") { library.rescanFromFiles(manual: true) }
+                        .disabled(library.scanningFiles || library.importRunning)
+                        .accessibilityHint("Rescans the AudiFun folder and announces anything new copied in through the Files app")
+                    Button("Copy AudiFun Documents path") { library.copyDocumentsPath() }
+                        .accessibilityHint("Copies the exact folder path AudiFun is using, to paste to Charlotte or compare with the Files app")
+                    if !library.scanStatus.isEmpty {
+                        Text(library.scanStatus)
+                            .accessibilityLabel("Files check: \(library.scanStatus)")
+                    }
+                }
                 Section("Library") {
                     ForEach(library.items) { item in
                         if item.isFolder {
@@ -224,6 +360,9 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("AudiFun")
+            .onChange(of: scenePhase) { phase in
+                if phase == .active { library.rescanFromFiles() }
+            }
             // UIKit picker, not SwiftUI fileImporter: a folder-only
             // fileImporter left Open greyed out inside folders on
             // device (and as a LiveContainer guest). A multi-select
@@ -371,10 +510,13 @@ final class PickerHostViewController: UIViewController {
 }
 
 struct FolderView: View {
+    @Environment(\.scenePhase) var scenePhase
     @ObservedObject var engine: PlayerEngine
     @ObservedObject var library: Library
     let folder: URL
+    @State var refreshToken = 0
     var items: [LibraryItem] {
+        _ = refreshToken // re-read the folder when this changes
         let urls = (try? FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
         return urls.map { u in
@@ -394,6 +536,10 @@ struct FolderView: View {
             }
         }
         .navigationTitle(folder.lastPathComponent)
+        .onAppear { refreshToken += 1 }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { refreshToken += 1 }
+        }
     }
 }
 

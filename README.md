@@ -4,7 +4,7 @@ Charlie's own small iOS audio player and batch converter, built because
 Kymatica's AudioShare can't be modified. VoiceOver-first, ship-empty:
 no music, MIDI or soundfonts are bundled — Charlie imports his own files.
 
-## Features (v0.5.0)
+## Features (v0.5.1)
 
 - Plays WAV, MP3, M4A/AAC, FLAC, AIFF (AVAudioPlayer)
 - Plays OGG Vorbis (stb_vorbis decoder, public domain / MIT)
@@ -111,3 +111,25 @@ candidate and need not spend a sideload slot permanently.
 - **Copy import diagnostics** copies version, free space, library
   contents and the log to paste to Charlotte if an import fails. The
   log also lives in the library as `import-log.txt`.
+
+## Files app visibility (0.5.1)
+
+- `UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace` are
+  both true (they already were; 0.5.1 adds CI guards proving they ship
+  in the packaged Info.plist, plus foreground rescanning).
+- AudiFun's library is its Documents folder, seeded with Music, MIDI,
+  Soundfonts, Sounds, Converted, Imports and a marker file
+  `AUDIFUN - copy files and folders here.txt`.
+- **Real install (AltStore):** Files → On My iPhone → AudiFun, like
+  AudioShare. Copy files or whole folders in, return to AudiFun; it
+  rescans on foreground, announces new items, and extracts copied
+  zips into Imports with spoken progress. "Check for files copied in
+  Files" rescans on demand; "Copy AudiFun Documents path" copies the
+  exact path.
+- **LiveContainer guest:** iOS only gives Files entries to real
+  installs, so there is no AudiFun entry. The same Documents folder is
+  at Files → On My iPhone → LiveContainer → Data → Application →
+  <UUID> → Documents (find the right UUID by the marker file inside
+  Documents). Copying in there works exactly the same once AudiFun
+  rescans. The alternative is a real AltStore install, which spends
+  one of the three sideload slots while active.

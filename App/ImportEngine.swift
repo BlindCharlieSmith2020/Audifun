@@ -62,6 +62,8 @@ extension Library {
             "AudiFun import diagnostics",
             "Version: \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")",
             "Documents: \(folder.path)",
+            "UIFileSharingEnabled: \(Bundle.main.infoDictionary?["UIFileSharingEnabled"] as? Bool ?? false)",
+            "LSSupportsOpeningDocumentsInPlace: \(Bundle.main.infoDictionary?["LSSupportsOpeningDocumentsInPlace"] as? Bool ?? false)",
             "Free space: \(free.map { "\($0 / 1_000_000) MB" } ?? "unknown")",
             "Import running: \(importRunning), progress: \(importProgressText)",
             "Last status: \(importStatus)",
