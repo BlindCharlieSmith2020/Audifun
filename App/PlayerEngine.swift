@@ -2,7 +2,7 @@ import Foundation
 import AVFoundation
 import COgg
 
-enum TrackKind { case audio, ogg, midi, soundfont, other }
+enum TrackKind { case audio, ogg, midi, soundfont, archive, other }
 
 func kind(of url: URL) -> TrackKind {
     switch url.pathExtension.lowercased() {
@@ -10,6 +10,7 @@ func kind(of url: URL) -> TrackKind {
     case "ogg", "oga": return .ogg
     case "mid", "midi": return .midi
     case "sf2", "dls": return .soundfont
+    case "zip": return .archive
     default: return .other
     }
 }
@@ -58,6 +59,7 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         case .ogg: playOgg(url)
         case .midi: playMidi(url)
         case .soundfont: setSoundfont(url); nowPlaying = "Soundfont loaded"
+        case .archive: status = "Zip archive. Use Extract to unzip it into Imports"
         case .other: status = "Unsupported file type"
         }
     }
@@ -144,6 +146,30 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         } catch { status = "MIDI error: \(error.localizedDescription)" }
     }
 
+    private var previewStopWork: DispatchWorkItem?
+
+    /// Play a short preview snippet (from the start, or a third in for
+    /// long audio files), then stop. Announced via status.
+    func preview(_ url: URL, seconds: Double = 15) {
+        previewStopWork?.cancel()
+        play(url)
+        guard kind(of: url) == .audio, duration > seconds * 2 else {
+            schedulePreviewStop(after: seconds); return
+        }
+        seek(to: duration / 3)
+        schedulePreviewStop(after: seconds)
+    }
+
+    private func schedulePreviewStop(after seconds: Double) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isPlaying else { return }
+            self.stop()
+            self.status = "Preview finished"
+        }
+        previewStopWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
     func togglePlayPause() {
         if let p = player {
             if p.isPlaying { p.pause(); isPlaying = false } else { p.play(); isPlaying = true }
@@ -155,7 +181,7 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    func stop() { stopAll(); position = 0; nowPlaying = "Nothing playing" }
+    func stop() { previewStopWork?.cancel(); stopAll(); position = 0; nowPlaying = "Nothing playing" }
 
     private func stopAll() {
         player?.stop(); player = nil

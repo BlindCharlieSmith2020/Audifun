@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import UIKit
 
 struct LibraryItem: Identifiable {
     let id = UUID()
@@ -11,11 +12,12 @@ struct LibraryItem: Identifiable {
 final class Library: ObservableObject {
     @Published var items: [LibraryItem] = []
     @Published var folder: URL
+    @Published var importStatus: String = ""
 
     init() {
         folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         // Seed friendly folders so Files browsing is organised from day one.
-        for name in ["Music", "MIDI", "Soundfonts", "Sounds", "Converted"] {
+        for name in ["Music", "MIDI", "Soundfonts", "Sounds", "Converted", "Imports"] {
             try? FileManager.default.createDirectory(at: folder.appendingPathComponent(name),
                                                      withIntermediateDirectories: true)
         }
@@ -30,21 +32,91 @@ final class Library: ObservableObject {
         }.sorted { ($0.isFolder ? 0 : 1, $0.name.lowercased()) < ($1.isFolder ? 0 : 1, $1.name.lowercased()) }
     }
 
+    /// Imports files picked from Files, iCloud Drive, Dropbox or any other
+    /// Files provider (the document picker shows every enabled location).
+    /// Zip archives are extracted into Imports/<archive name>/.
     func importFiles(_ urls: [URL]) {
+        var notes: [String] = []
         for u in urls {
             let scoped = u.startAccessingSecurityScopedResource()
             defer { if scoped { u.stopAccessingSecurityScopedResource() } }
+            if kind(of: u) == .archive {
+                notes.append(extractArchive(u))
+                continue
+            }
             let destFolder: String
             switch kind(of: u) {
             case .midi: destFolder = "MIDI"
             case .soundfont: destFolder = "Soundfonts"
             default: destFolder = "Music"
             }
-            let dest = folder.appendingPathComponent(destFolder).appendingPathComponent(u.lastPathComponent)
-            try? FileManager.default.removeItem(at: dest)
-            try? FileManager.default.copyItem(at: u, to: dest)
+            let dest = uniqueDestination(folder.appendingPathComponent(destFolder)
+                .appendingPathComponent(u.lastPathComponent))
+            do {
+                try FileManager.default.copyItem(at: u, to: dest)
+                notes.append("Imported \(u.lastPathComponent)")
+            } catch {
+                notes.append("Could not import \(u.lastPathComponent): \(error.localizedDescription)")
+            }
         }
+        importStatus = notes.joined(separator: ". ")
+        announce(importStatus)
         reload()
+    }
+
+    /// Copies a whole folder (from Files/iCloud/Dropbox) into Imports/,
+    /// preserving its structure. Zips inside are left as files; extract
+    /// them from their detail screen.
+    func importFolder(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let dest = uniqueDestination(folder.appendingPathComponent("Imports")
+            .appendingPathComponent(url.lastPathComponent))
+        do {
+            try FileManager.default.copyItem(at: url, to: dest)
+            importStatus = "Imported folder \(url.lastPathComponent) into Imports"
+        } catch {
+            importStatus = "Could not import folder: \(error.localizedDescription)"
+        }
+        announce(importStatus)
+        reload()
+    }
+
+    @discardableResult
+    func extractArchive(_ url: URL) -> String {
+        let base = url.deletingPathExtension().lastPathComponent
+        let dest = uniqueDestination(folder.appendingPathComponent("Imports")
+            .appendingPathComponent(base))
+        do {
+            let result = try ZipExtractor.extract(zipURL: url, to: dest)
+            var note = "Extracted \(result.extracted.count) files from \(url.lastPathComponent) into Imports/\(dest.lastPathComponent)"
+            if !result.skipped.isEmpty {
+                note += ". Skipped \(result.skipped.count): " + result.skipped.prefix(5).joined(separator: ", ")
+            }
+            return note
+        } catch {
+            return "Could not extract \(url.lastPathComponent): \(error.localizedDescription)"
+        }
+    }
+
+    private func uniqueDestination(_ url: URL) -> URL {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) { return url }
+        let dir = url.deletingLastPathComponent()
+        let base = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension
+        var n = 2
+        while true {
+            let name = ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)"
+            let candidate = dir.appendingPathComponent(name)
+            if !fm.fileExists(atPath: candidate.path) { return candidate }
+            n += 1
+        }
+    }
+
+    private func announce(_ message: String) {
+        guard !message.isEmpty else { return }
+        UIAccessibility.post(notification: .announcement, argument: message)
     }
 }
 
@@ -53,6 +125,7 @@ struct ContentView: View {
     @StateObject var library = Library()
     @StateObject var converter = BatchConverter()
     @State var showingImporter = false
+    @State var showingFolderImporter = false
     @State var showingConvertFiles = false
     @State var showingConvertFolder = false
     @State var convertFormat: ConvertFormat = .m4a
@@ -125,27 +198,42 @@ struct ContentView: View {
                     }
                     Text("Output goes to the Converted folder, keeping file names. MIDI files render through your loaded soundfont.")
                 }
+                Section("Import") {
+                    Button("Import files from Files, iCloud or Dropbox") { showingImporter = true }
+                        .accessibilityHint("Opens the document picker. Dropbox and iCloud Drive appear as locations if their apps are installed and enabled in Files. Zip archives are extracted automatically")
+                    Button("Import a folder") { showingFolderImporter = true }
+                        .accessibilityHint("Copies a whole folder from Files, iCloud or Dropbox into the Imports folder")
+                    if !library.importStatus.isEmpty {
+                        Text(library.importStatus)
+                            .accessibilityLabel("Import status: \(library.importStatus)")
+                    }
+                    Text("Dropbox: install the Dropbox app, sign in, then enable Dropbox in Files under Browse, More, Edit. It then appears as a location in the import picker. No separate AudiFun Dropbox login is needed.")
+                }
                 Section("Library") {
-                    Button("Import files") { showingImporter = true }
                     ForEach(library.items) { item in
                         if item.isFolder {
                             NavigationLink(item.name) {
-                                FolderView(engine: engine, folder: item.url)
+                                FolderView(engine: engine, library: library, folder: item.url)
                             }
                             .accessibilityLabel("Folder \(item.name)")
                         } else {
-                            Button(item.name) { engine.play(item.url) }
-                                .accessibilityLabel("\(item.name), \(label(for: item.url))")
-                                .accessibilityHint("Double tap to play")
+                            FileRow(engine: engine, library: library, url: item.url)
                         }
                     }
                 }
             }
             .navigationTitle("AudiFun")
             .fileImporter(isPresented: $showingImporter,
-                          allowedContentTypes: [.audio, .midi, .data],
+                          allowedContentTypes: [.audio, .midi, .zip, .data],
                           allowsMultipleSelection: true) { result in
                 if case .success(let urls) = result { library.importFiles(urls) }
+            }
+            .fileImporter(isPresented: $showingFolderImporter,
+                          allowedContentTypes: [.folder],
+                          allowsMultipleSelection: false) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    library.importFolder(url)
+                }
             }
             .fileImporter(isPresented: $showingConvertFiles,
                           allowedContentTypes: [.audio, .midi, UTType(filenameExtension: "ogg") ?? .data],
@@ -159,7 +247,8 @@ struct ContentView: View {
             }
             .onOpenURL { url in
                 library.importFiles([url])
-                if kind(of: url) == .soundfont { engine.setSoundfont(url) } else { engine.play(url) }
+                if kind(of: url) == .soundfont { engine.setSoundfont(url) }
+                else if kind(of: url) != .archive { engine.play(url) }
             }
         }
     }
@@ -179,6 +268,7 @@ struct ContentView: View {
         case .ogg: return "OGG file"
         case .midi: return "MIDI file"
         case .soundfont: return "soundfont. Double tap to load"
+        case .archive: return "zip archive"
         case .other: return "file"
         }
     }
@@ -189,18 +279,140 @@ struct ContentView: View {
 
 struct FolderView: View {
     @ObservedObject var engine: PlayerEngine
+    @ObservedObject var library: Library
     let folder: URL
     var items: [LibraryItem] {
-        let urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        return urls.map { LibraryItem(url: $0, isFolder: false) }
-            .sorted { $0.name.lowercased() < $1.name.lowercased() }
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        return urls.map { u in
+            LibraryItem(url: u, isFolder: (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false)
+        }.sorted { ($0.isFolder ? 0 : 1, $0.name.lowercased()) < ($1.isFolder ? 0 : 1, $1.name.lowercased()) }
     }
     var body: some View {
         List(items) { item in
-            Button(item.name) { engine.play(item.url) }
-                .accessibilityHint(kind(of: item.url) == .soundfont ? "Double tap to load soundfont"
-                                                                     : "Double tap to play")
+            if item.isFolder {
+                NavigationLink(item.name) {
+                    FolderView(engine: engine, library: library, folder: item.url)
+                }
+                .accessibilityLabel("Folder \(item.name)")
+            } else {
+                FileRow(engine: engine, library: library, url: item.url)
+            }
         }
         .navigationTitle(folder.lastPathComponent)
+    }
+}
+
+/// One library file: tap plays/loads, swipe or long-press actions give
+/// Preview snippet, Details and Quick Look.
+struct FileRow: View {
+    @ObservedObject var engine: PlayerEngine
+    @ObservedObject var library: Library
+    let url: URL
+    @State var showingDetail = false
+    @State var showingQuickLook = false
+
+    var body: some View {
+        Button(url.lastPathComponent) { activate() }
+            .accessibilityLabel("\(url.lastPathComponent), \(FilePreview.kindDescription(url))")
+            .accessibilityHint(hint)
+            .accessibilityActions {
+                Button("Preview snippet") { engine.preview(url) }
+                Button("File details") { showingDetail = true }
+                Button("Quick Look preview") { showingQuickLook = true }
+                if kind(of: url) == .archive {
+                    Button("Extract zip archive") {
+                        library.importStatus = library.extractArchive(url)
+                        library.reload()
+                    }
+                }
+            }
+            .contextMenu {
+                Button("Play") { activate() }
+                Button("Preview snippet") { engine.preview(url) }
+                Button("File details") { showingDetail = true }
+                Button("Quick Look preview") { showingQuickLook = true }
+                if kind(of: url) == .archive {
+                    Button("Extract zip archive") {
+                        library.importStatus = library.extractArchive(url)
+                        library.reload()
+                    }
+                }
+            }
+            .sheet(isPresented: $showingDetail) {
+                FileDetailView(engine: engine, library: library, url: url)
+            }
+            .sheet(isPresented: $showingQuickLook) {
+                QuickLookSheet(url: url)
+                    .accessibilityLabel("Quick Look preview of \(url.lastPathComponent)")
+            }
+    }
+
+    var hint: String {
+        switch kind(of: url) {
+        case .soundfont: return "Double tap to load soundfont. Actions include preview and details"
+        case .archive: return "Double tap to extract into Imports. Actions include details"
+        default: return "Double tap to play. Actions include preview snippet and details"
+        }
+    }
+
+    func activate() {
+        if kind(of: url) == .archive {
+            library.importStatus = library.extractArchive(url)
+            UIAccessibility.post(notification: .announcement, argument: library.importStatus)
+            library.reload()
+        } else {
+            engine.play(url)
+        }
+    }
+}
+
+struct FileDetailView: View {
+    @ObservedObject var engine: PlayerEngine
+    @ObservedObject var library: Library
+    let url: URL
+    @State var metadata: FileMetadata?
+    @State var showingQuickLook = false
+    @Environment(\.dismiss) var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("File details") {
+                    if let metadata {
+                        ForEach(metadata.lines, id: \.self) { line in Text(line) }
+                    } else {
+                        Text("Reading file details…")
+                    }
+                }
+                Section("Actions") {
+                    if kind(of: url) == .archive {
+                        Button("Extract zip archive into Imports") {
+                            library.importStatus = library.extractArchive(url)
+                            UIAccessibility.post(notification: .announcement,
+                                                 argument: library.importStatus)
+                            library.reload()
+                        }
+                    } else if kind(of: url) == .soundfont {
+                        Button("Load soundfont") { engine.setSoundfont(url) }
+                    } else {
+                        Button("Play") { engine.play(url) }
+                        Button("Preview snippet, 15 seconds") { engine.preview(url) }
+                    }
+                    Button("Quick Look preview") { showingQuickLook = true }
+                    Button("Stop playback") { engine.stop() }
+                }
+            }
+            .navigationTitle(url.lastPathComponent)
+            .toolbar {
+                Button("Done") { dismiss() }
+                    .accessibilityLabel("Close file details")
+            }
+            .sheet(isPresented: $showingQuickLook) {
+                QuickLookSheet(url: url)
+                    .accessibilityLabel("Quick Look preview of \(url.lastPathComponent)")
+            }
+            .task { metadata = await FilePreview.metadata(for: url) }
+        }
     }
 }

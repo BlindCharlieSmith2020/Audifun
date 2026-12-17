@@ -6,6 +6,8 @@ cc -O2 -I Engine/include -o /tmp/cp-ogg-test Tests/ogg_test.c Engine/ogg_bridge.
 if command -v swiftc >/dev/null 2>&1; then
   swiftc -O -o /tmp/audifun-convert-test App/ConvertPlan.swift Tests/convert/main.swift
   /tmp/audifun-convert-test
+  swiftc -O -o /tmp/audifun-zip-test App/ZipSafety.swift Tests/zip/main.swift
+  /tmp/audifun-zip-test
 else
   echo "swiftc not found, skipping convert-plan tests"
 fi

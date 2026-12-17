@@ -4,7 +4,7 @@ Charlie's own small iOS audio player and batch converter, built because
 Kymatica's AudioShare can't be modified. VoiceOver-first, ship-empty:
 no music, MIDI or soundfonts are bundled — Charlie imports his own files.
 
-## Features (v0.2.0)
+## Features (v0.3.0)
 
 - Plays WAV, MP3, M4A/AAC, FLAC, AIFF (AVAudioPlayer)
 - Plays OGG Vorbis (stb_vorbis decoder, public domain / MIT)
@@ -14,8 +14,23 @@ no music, MIDI or soundfonts are bundled — Charlie imports his own files.
 - Batch converter: choose multiple files or a whole folder (scanned
   recursively), convert in one go with VoiceOver progress announcements
 - Library folders created on first launch: Music, MIDI, Soundfonts,
-  Sounds, Converted (also visible in Files → On My iPhone → AudiFun)
-- Import files button; Share / Open-in for .mid, .ogg, .sf2 and audio
+  Sounds, Converted, Imports (also visible in Files → On My iPhone → AudiFun)
+- Import files/folders from Files, iCloud Drive, Dropbox or any other
+  Files provider through the document picker (see docs/DROPBOX.md —
+  no separate AudiFun Dropbox login; native OAuth would need Charlie's
+  own Dropbox app key and is designed but not built)
+- Zip archive decompression: import or tap a .zip and it extracts into
+  Imports/<archive name>/, preserving folders. Safe by design: path
+  traversal, absolute paths, symlinks, encrypted entries and zip bombs
+  are refused/skipped and announced; existing files are never
+  overwritten. Stored + deflated entries, ZIP64, CRC-32 verified,
+  using Apple's Compression framework (no third-party code).
+  Not supported: .rar/.7z, encrypted zips, bzip2/lzma entries.
+- File previews: every file has VoiceOver actions — Preview snippet
+  (15 seconds), File details (kind, size, modified date, duration,
+  sample rate/channels where readable), and Quick Look preview.
+  Nested folders from imports/extractions browse recursively.
+- Share / Open-in for .mid, .ogg, .sf2, .zip and audio
 - Labelled controls: Play/Pause, Stop, Loop, Seek, Volume, Speed
 - Background audio
 
@@ -50,6 +65,10 @@ files convert *from* fine.
 3. Import OGG/audio (go to Music), tap to play.
 4. Batch converter section: pick format/options, then "Choose files to
    convert" or "Choose folder to convert".
+5. Import section: "Import files from Files, iCloud or Dropbox" or
+   "Import a folder". Zips extract into Imports automatically.
+6. Any file: VoiceOver actions (swipe up/down) for Preview snippet,
+   File details and Quick Look preview.
 
 ## Install
 
