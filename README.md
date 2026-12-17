@@ -4,7 +4,7 @@ Charlie's own small iOS audio player and batch converter, built because
 Kymatica's AudioShare can't be modified. VoiceOver-first, ship-empty:
 no music, MIDI or soundfonts are bundled — Charlie imports his own files.
 
-## Features (v0.4.0)
+## Features (v0.4.1)
 
 - Plays WAV, MP3, M4A/AAC, FLAC, AIFF (AVAudioPlayer)
 - Plays OGG Vorbis (stb_vorbis decoder, public domain / MIT)
@@ -70,8 +70,12 @@ files convert *from* fine.
 3. Import OGG/audio (go to Music), tap to play.
 4. Batch converter section: pick format/options, then "Choose files to
    convert" or "Choose folder to convert".
-5. Import section: "Import files from Files, iCloud or Dropbox" or
-   "Import a folder". Zips extract into Imports automatically.
+5. Import section: "Import files and folders from Files, iCloud or
+   Dropbox" (or "Import a folder" — same picker). Picking a folder:
+   in the picker tap the More button (three dots), choose Select, tap
+   the circle beside the folder (and any files), then Open. Tapping a
+   folder itself just opens it to look inside. Folders copy into
+   Imports recursively; zips extract into Imports automatically.
 6. Any file: VoiceOver actions (swipe up/down) for Preview snippet,
    File details and Quick Look preview.
 

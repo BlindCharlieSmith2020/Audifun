@@ -42,6 +42,12 @@ final class Library: ObservableObject {
         for u in urls {
             let scoped = u.startAccessingSecurityScopedResource()
             defer { if scoped { u.stopAccessingSecurityScopedResource() } }
+            if isDirectory(u) {
+                let (note, dest) = copyFolder(u)
+                notes.append(note)
+                if let dest { destinations.append(dest) }
+                continue
+            }
             if kind(of: u) == .archive {
                 notes.append(extractArchive(u))
                 continue
@@ -69,21 +75,41 @@ final class Library: ObservableObject {
     }
 
     /// Copies a whole folder (from Files/iCloud/Dropbox) into Imports/,
-    /// preserving its structure. Zips inside are left as files; extract
-    /// them from their detail screen.
+    /// preserving its structure recursively. Zips inside are left as
+    /// files; extract them from their detail screen.
     func importFolder(_ url: URL) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        importStatus = copyFolder(url).note
+        announce(importStatus)
+        reload()
+    }
+
+    func isDirectory(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+    }
+
+    /// Recursive folder copy into Imports/. Caller holds security scope.
+    private func copyFolder(_ url: URL) -> (note: String, dest: URL?) {
         let dest = uniqueDestination(folder.appendingPathComponent("Imports")
             .appendingPathComponent(url.lastPathComponent))
         do {
             try FileManager.default.copyItem(at: url, to: dest)
-            importStatus = "Imported folder \(url.lastPathComponent) into Imports"
+            let count = countFiles(in: dest)
+            return ("Imported folder \(url.lastPathComponent) into Imports, \(count) files", dest)
         } catch {
-            importStatus = "Could not import folder: \(error.localizedDescription)"
+            return ("Could not import folder \(url.lastPathComponent): \(error.localizedDescription)", nil)
         }
-        announce(importStatus)
-        reload()
+    }
+
+    private func countFiles(in folder: URL) -> Int {
+        guard let walker = FileManager.default.enumerator(
+            at: folder, includingPropertiesForKeys: [.isDirectoryKey]) else { return 0 }
+        var n = 0
+        for case let url as URL in walker {
+            if !isDirectory(url) { n += 1 }
+        }
+        return n
     }
 
     @discardableResult
@@ -129,7 +155,6 @@ struct ContentView: View {
     @StateObject var library = Library()
     @StateObject var converter = BatchConverter()
     @State var showingImporter = false
-    @State var showingFolderImporter = false
     @State var showingConvertFiles = false
     @State var showingConvertFolder = false
     @State var convertFormat: ConvertFormat = .m4a
@@ -210,10 +235,11 @@ struct ContentView: View {
                     Text("Output goes to the Converted folder, keeping file names. MIDI files render through your loaded soundfont.")
                 }
                 Section("Import") {
-                    Button("Import files from Files, iCloud or Dropbox") { showingImporter = true }
-                        .accessibilityHint("Opens the document picker. Dropbox and iCloud Drive appear as locations if their apps are installed and enabled in Files. Zip archives are extracted automatically")
-                    Button("Import a folder") { showingFolderImporter = true }
-                        .accessibilityHint("Copies a whole folder from Files, iCloud or Dropbox into the Imports folder")
+                    Button("Import files and folders from Files, iCloud or Dropbox") { showingImporter = true }
+                        .accessibilityHint("Opens the document picker. To pick a folder, do not tap into it. Tap the More button, choose Select, tap the circle beside the folder and any files, then tap Open. Folders copy into Imports with everything inside. Zip archives are extracted automatically")
+                    Button("Import a folder") { showingImporter = true }
+                        .accessibilityHint("Same picker. Tap the More button, choose Select, tap the circle beside the folder, then tap Open. Do not tap into the folder first")
+                    Text("Picking a folder: in the picker, tap the More button (three dots), choose Select, tap the circle beside the folder, then Open. Tapping the folder itself just opens it to look inside.")
                     if !library.importStatus.isEmpty {
                         Text(library.importStatus)
                             .accessibilityLabel("Import status: \(library.importStatus)")
@@ -235,21 +261,17 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("AudiFun")
-            .fileImporter(isPresented: $showingImporter,
-                          allowedContentTypes: [.audio, .midi, .zip, .data],
-                          allowsMultipleSelection: true) { result in
-                if case .success(let urls) = result {
+            // UIKit picker, not SwiftUI fileImporter: a folder-only
+            // fileImporter left Open greyed out inside folders on
+            // device (and as a LiveContainer guest). A multi-select
+            // .item picker lets Charlie tick files AND folders with
+            // Select mode circles, then Open.
+            .sheet(isPresented: $showingImporter) {
+                DocumentPicker(isPresented: $showingImporter) { urls in
                     let destinations = library.importFiles(urls)
-                    if let sf = destinations.last(where: { kind(of: $0) == .soundfont }) {
+                    if let sf = findSoundfont(in: destinations) {
                         engine.setSoundfont(sf)
                     }
-                }
-            }
-            .fileImporter(isPresented: $showingFolderImporter,
-                          allowedContentTypes: [.folder],
-                          allowsMultipleSelection: false) { result in
-                if case .success(let urls) = result, let url = urls.first {
-                    library.importFolder(url)
                 }
             }
             .fileImporter(isPresented: $showingConvertFiles,
@@ -257,10 +279,10 @@ struct ContentView: View {
                           allowsMultipleSelection: true) { result in
                 if case .success(let urls) = result { startConversion(urls) }
             }
-            .fileImporter(isPresented: $showingConvertFolder,
-                          allowedContentTypes: [.folder],
-                          allowsMultipleSelection: false) { result in
-                if case .success(let urls) = result { startConversion(urls) }
+            .sheet(isPresented: $showingConvertFolder) {
+                DocumentPicker(isPresented: $showingConvertFolder) { urls in
+                    startConversion(urls)
+                }
             }
             .onOpenURL { url in
                 library.importFiles([url])
@@ -291,6 +313,57 @@ struct ContentView: View {
     }
     func timeString(_ s: Double) -> String {
         let t = Int(s); return "\(t / 60) minutes \(t % 60) seconds"
+    }
+
+    /// First SF2 among imported files, searching imported folders too.
+    func findSoundfont(in destinations: [URL]) -> URL? {
+        for dest in destinations {
+            if kind(of: dest) == .soundfont { return dest }
+            if library.isDirectory(dest),
+               let walker = FileManager.default.enumerator(at: dest, includingPropertiesForKeys: nil) {
+                for case let url as URL in walker where kind(of: url) == .soundfont {
+                    return url
+                }
+            }
+        }
+        return nil
+    }
+}
+
+/// Multi-select document picker for files AND folders together.
+/// Content type .item covers files and folders; allowsMultipleSelection
+/// gives the Select mode with circles beside every item, folders
+/// included, so Open enables once anything is ticked. (The old
+/// folder-only SwiftUI fileImporter navigated into folders and left
+/// Open greyed out, with no way to choose the folder itself.)
+struct DocumentPicker: UIViewControllerRepresentable {
+    @Binding var isPresented: Bool
+    var onPick: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item],
+                                                    asCopy: false)
+        picker.allowsMultipleSelection = true
+        picker.shouldShowFileExtensions = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let parent: DocumentPicker
+        init(_ parent: DocumentPicker) { self.parent = parent }
+        func documentPicker(_ controller: UIDocumentPickerViewController,
+                            didPickDocumentsAt urls: [URL]) {
+            parent.isPresented = false
+            parent.onPick(urls)
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            parent.isPresented = false
+        }
     }
 }
 
