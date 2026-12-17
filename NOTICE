@@ -1,0 +1,4 @@
+AudiFun — Charlie Smith.
+OGG Vorbis decoding: stb_vorbis by Sean Barrett, public domain / MIT
+(dual licence, see end of Engine/stb_vorbis.c).
+No music, MIDI files or soundfonts are bundled. Users import their own.

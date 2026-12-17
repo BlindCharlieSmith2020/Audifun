@@ -1,0 +1,31 @@
+name: AudiFun
+options:
+  bundleIdPrefix: nz.charlie
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "2"
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SWIFT_INCLUDE_PATHS: $(SRCROOT)/Engine/include
+    HEADER_SEARCH_PATHS: $(SRCROOT)/Engine/include
+    ENABLE_BITCODE: NO
+targets:
+  AudiFun:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Engine
+        excludes: ["include"]
+      - path: NOTICE
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: nz.charlie.audifun
+        PRODUCT_NAME: AudiFun
+        INFOPLIST_FILE: App/Info.plist
+        GENERATE_INFOPLIST_FILE: NO

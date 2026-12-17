@@ -1,0 +1,4 @@
+module COgg {
+    header "ogg_bridge.h"
+    export *
+}

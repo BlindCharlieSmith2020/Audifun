@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cc -O2 -I Engine/include -o /tmp/cp-ogg-test Tests/ogg_test.c Engine/ogg_bridge.c Engine/stb_vorbis.c -lm
+/tmp/cp-ogg-test
+if command -v swiftc >/dev/null 2>&1; then
+  swiftc -O -o /tmp/audifun-convert-test App/ConvertPlan.swift Tests/convert/main.swift
+  /tmp/audifun-convert-test
+else
+  echo "swiftc not found, skipping convert-plan tests"
+fi

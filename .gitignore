@@ -1,0 +1,7 @@
+*.xcodeproj/
+build-dd/
+Payload/
+*.ipa
+*.sf2
+*.mid
+*.ogg

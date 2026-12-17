@@ -1,0 +1,65 @@
+# AudiFun
+
+Charlie's own small iOS audio player and batch converter, built because
+Kymatica's AudioShare can't be modified. VoiceOver-first, ship-empty:
+no music, MIDI or soundfonts are bundled — Charlie imports his own files.
+
+## Features (v0.2.0)
+
+- Plays WAV, MP3, M4A/AAC, FLAC, AIFF (AVAudioPlayer)
+- Plays OGG Vorbis (stb_vorbis decoder, public domain / MIT)
+- Plays MIDI (.mid) through Charlie's own imported SF2 soundfont
+  (AVAudioSequencer + 16 AVAudioUnitSampler units, GM banks,
+  percussion on channel 10)
+- Batch converter: choose multiple files or a whole folder (scanned
+  recursively), convert in one go with VoiceOver progress announcements
+- Library folders created on first launch: Music, MIDI, Soundfonts,
+  Sounds, Converted (also visible in Files → On My iPhone → AudiFun)
+- Import files button; Share / Open-in for .mid, .ogg, .sf2 and audio
+- Labelled controls: Play/Pause, Stop, Loop, Seek, Volume, Speed
+- Background audio
+
+## Batch converter — honest format support
+
+Inputs: WAV, MP3, M4A/AAC, FLAC, AIFF, CAF (AVFoundation), OGG Vorbis
+(stb_vorbis decode), MIDI (offline-rendered through your loaded SF2,
+with a 2-second decay tail).
+
+Outputs:
+
+- **WAV** — PCM 16-bit, any input
+- **M4A** — AAC at 64/128/192/256 kbps, any input
+
+Options: sample rate (original / 22050 / 44100 / 48000 Hz), bitrate
+(M4A), skip files already converted (on by default; off = overwrite).
+Output keeps the original file names and lands in the Converted folder.
+Name collisions inside one batch get " (2)", " (3)", … Progress and a
+final converted/skipped/failed summary are announced to VoiceOver;
+conversion can be cancelled.
+
+Not supported as output, honestly: MP3 (Apple ships no MP3 encoder;
+LAME is LGPL and not bundled), FLAC (encoding via AVAudioFile is not
+reliable), OGG (stb_vorbis is decode-only; encoding would need
+libvorbis — a possible future addition, BSD-licensed). FLAC and MP3
+files convert *from* fine.
+
+## Use
+
+1. Import your SF2 (goes to Soundfonts), tap it once to load it.
+2. Import MIDI files (go to MIDI), tap to play through the soundfont.
+3. Import OGG/audio (go to Music), tap to play.
+4. Batch converter section: pick format/options, then "Choose files to
+   convert" or "Choose folder to convert".
+
+## Install
+
+Unsigned IPA from GitHub Actions (artifact `AudiFun-ipa`), install
+with AltStore. No app extension, so it is a good LiveContainer guest
+candidate and need not spend a sideload slot permanently.
+
+## Honest limits
+
+- SF2 only (not SF3); first program change per channel sets the preset.
+- OGG decoded whole-file into memory; very long files use RAM.
+- Speed control affects audio/MIDI; OGG speed is not yet applied.
+- Not yet compiled on iOS — first CI build is the real test.
