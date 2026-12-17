@@ -4,13 +4,19 @@ Charlie's own small iOS audio player and batch converter, built because
 Kymatica's AudioShare can't be modified. VoiceOver-first, ship-empty:
 no music, MIDI or soundfonts are bundled — Charlie imports his own files.
 
-## Features (v0.5.1)
+## Features (v0.5.2)
 
 - Plays WAV, MP3, M4A/AAC, FLAC, AIFF (AVAudioPlayer)
 - Plays OGG Vorbis (stb_vorbis decoder, public domain / MIT)
 - Plays MIDI (.mid) through Charlie's own imported SF2 soundfont
-  (AVAudioSequencer + 16 AVAudioUnitSampler units, GM banks,
-  percussion on channel 10)
+  (AVAudioSequencer + one AVAudioUnitSampler per used MIDI channel,
+  routed by channel with each channel's first program; percussion on
+  channel 10. The loaded soundfont is remembered across launches and
+  auto-discovered in the library if copied in via Files. MIDI start,
+  missing-soundfont and load failures are announced to VoiceOver, and
+  Settings has Find soundfont and Play test tone buttons.)
+- Large folders list lazily in pages of 200 with a Show more button;
+  no per-file metadata is read for listing.
 - Batch converter: choose multiple files or a whole folder (scanned
   recursively), convert in one go with VoiceOver progress announcements
 - Library folders created on first launch: Music, MIDI, Soundfonts,
