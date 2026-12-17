@@ -306,11 +306,12 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
             let program = UInt8(clamping: info.channelPrograms[channel] ?? 0)
             // GM melodic/percussion bank selectors, then plain bank 0
             // for SF2s that only expose presets there, then program 0.
-            let attempts: [(UInt8, UInt8)] = channel == 9
-                ? [(0x78, program), (0x78, 0), (0, program)]
-                : [(0x79, program), (0, program), (0x79, 0), (0, 0)]
+            let attempts: [(bank: UInt8, prog: UInt8)] = channel == 9
+                ? [(UInt8(0x78), program), (UInt8(0x78), UInt8(0)), (UInt8(0), program)]
+                : [(UInt8(0x79), program), (UInt8(0), program), (UInt8(0x79), UInt8(0)), (UInt8(0), UInt8(0))]
             var loaded = false
-            for (bank, prog) in attempts {
+            for attempt in attempts {
+                let bank = attempt.bank; let prog = attempt.prog
                 do {
                     try sampler.loadSoundBankInstrument(at: sf, program: prog,
                                                         bankMSB: bank, bankLSB: 0)
