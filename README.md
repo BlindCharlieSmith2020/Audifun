@@ -4,7 +4,7 @@ Charlie's own small iOS audio player and batch converter, built because
 Kymatica's AudioShare can't be modified. VoiceOver-first, ship-empty:
 no music, MIDI or soundfonts are bundled — Charlie imports his own files.
 
-## Features (v0.4.1)
+## Features (v0.5.0)
 
 - Plays WAV, MP3, M4A/AAC, FLAC, AIFF (AVAudioPlayer)
 - Plays OGG Vorbis (stb_vorbis decoder, public domain / MIT)
@@ -98,3 +98,16 @@ candidate and need not spend a sideload slot permanently.
 - **Import files and folders**: tapping one file imports just it; if Select circles appear, tick several then Open. (In LiveContainer the picker's Select mode may not appear — that is an iOS/LiveContainer picker limit, not your mistake.)
 - **Import everything beside a chosen file**: pick one file; AudiFun tries its neighbours and honestly says if iOS blocked it.
 - **Zip fallback (always works)**: in Files, long-press folder → Compress → Share/Open-in to AudiFun, or import the zip. It extracts into Imports.
+
+## Import progress and diagnostics (0.5.0)
+- Imports run in the background with a progress bar, percent, files
+  done/total, current file, spoken VoiceOver updates every 10 percent,
+  and a **Cancel import** button. The app stays usable while importing.
+- One bad file no longer kills the whole import: problems are counted,
+  announced with the first reason, and written to the import log.
+- Zips extract streaming (never loaded whole into memory), up to
+  50,000 entries; iCloud placeholders are downloaded first, with a
+  spoken note; free space is checked before starting.
+- **Copy import diagnostics** copies version, free space, library
+  contents and the log to paste to Charlotte if an import fails. The
+  log also lives in the library as `import-log.txt`.

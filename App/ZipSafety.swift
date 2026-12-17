@@ -5,9 +5,9 @@ import Foundation
 /// absolute paths, ".." traversal, Windows drive paths, backslash tricks,
 /// empty names and NUL bytes are all refused.
 enum ZipSafety {
-    static let maxEntries = 2000
-    static let maxTotalBytes: UInt64 = 2_000_000_000      // 2 GB extracted
-    static let maxEntryBytes: UInt64 = 1_000_000_000      // 1 GB per file
+    static let maxEntries = 50000
+    static let maxTotalBytes: UInt64 = 16_000_000_000     // 16 GB extracted (disk checked separately)
+    static let maxEntryBytes: UInt64 = 4_000_000_000      // 4 GB per file
     static let maxRatio: Double = 200                     // zip-bomb guard
 
     /// Returns cleaned relative path components, or nil if unsafe.
@@ -53,17 +53,22 @@ enum ZipSafety {
 }
 
 /// CRC-32 (IEEE) as stored in zip central directories.
-func zipCRC32(_ data: Data) -> UInt32 {
-    var table: [UInt32] = []
-    table.reserveCapacity(256)
-    for i in 0..<256 {
-        var c = UInt32(i)
-        for _ in 0..<8 { c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1 }
-        table.append(c)
-    }
-    var crc: UInt32 = 0xFFFF_FFFF
+/// Incremental form for streaming extraction: start state 0xFFFFFFFF,
+/// feed chunks, final value is state ^ 0xFFFFFFFF.
+private let zipCRC32Table: [UInt32] = (0..<256).map { i in
+    var c = UInt32(i)
+    for _ in 0..<8 { c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1 }
+    return c
+}
+
+func zipCRC32Update(_ state: UInt32, _ data: Data) -> UInt32 {
+    var crc = state
     for byte in data {
-        crc = table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
+        crc = zipCRC32Table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
     }
-    return crc ^ 0xFFFF_FFFF
+    return crc
+}
+
+func zipCRC32(_ data: Data) -> UInt32 {
+    zipCRC32Update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
 }

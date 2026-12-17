@@ -1,14 +1,18 @@
 import Foundation
 import Compression
 
-/// Minimal, safe ZIP extractor using Apple's Compression framework
+/// Safe, STREAMING ZIP extractor using Apple's Compression framework
 /// (COMPRESSION_ZLIB is raw DEFLATE, RFC 1951 — exactly what zip entries
-/// store). No third-party code. Supports stored + deflated entries,
-/// ZIP64 sizes/offsets in extra fields, CRC-32 verification.
-/// Not supported, honestly: encrypted entries, other compression methods
-/// (bzip2/lzma), multi-disk archives, .rar/.7z (different formats).
+/// store). No third-party code. The archive and each entry are processed
+/// in chunks, so multi-GB archives never load into memory (the old
+/// whole-file version could be killed silently on large archives).
+/// Per-entry failures are collected in `skipped` with reasons and never
+/// abort the whole extraction. Supports stored + deflated entries,
+/// ZIP64, CRC-32 verification. Not supported, honestly: encrypted
+/// entries, other compression methods (bzip2/lzma), multi-disk
+/// archives, .rar/.7z (different formats).
 enum ZipError: LocalizedError {
-    case notAZip, corrupt(String), unsupported(String), unsafe(String), tooLarge
+    case notAZip, corrupt(String), unsupported(String), unsafe(String), tooLarge, cancelled
     var errorDescription: String? {
         switch self {
         case .notAZip: return "Not a zip archive"
@@ -16,6 +20,7 @@ enum ZipError: LocalizedError {
         case .unsupported(let m): return "Unsupported zip feature: \(m)"
         case .unsafe(let m): return "Refused unsafe zip entry: \(m)"
         case .tooLarge: return "Archive is too large to extract safely"
+        case .cancelled: return "Extraction cancelled"
         }
     }
 }
@@ -37,13 +42,14 @@ enum ZipExtractor {
         var externalAttributes: UInt32
     }
 
-    /// Extracts `zipURL` under `destination` (created if needed), preserving
-    /// folder structure. Existing files are never overwritten: collisions
-    /// get " (2)", " (3)", … like the batch converter.
+    /// progress: (entries done, entries total, current entry name)
     static func extract(zipURL: URL, to destination: URL,
-                        progress: ((String) -> Void)? = nil) throws -> ZipExtractResult {
-        let data = try Data(contentsOf: zipURL)
-        let entries = try readCentralDirectory(data)
+                        progress: ((Int, Int, String) -> Void)? = nil,
+                        cancelled: (() -> Bool)? = nil) throws -> ZipExtractResult {
+        let handle = try FileHandle(forReadingFrom: zipURL)
+        defer { try? handle.close() }
+        let fileSize = try handle.seekToEnd()
+        let entries = try readCentralDirectory(handle: handle, fileSize: fileSize)
         guard entries.count <= ZipSafety.maxEntries else { throw ZipError.tooLarge }
         let total = entries.reduce(UInt64(0)) { $0 + $1.uncompressedSize }
         guard total <= ZipSafety.maxTotalBytes else { throw ZipError.tooLarge }
@@ -52,41 +58,153 @@ enum ZipExtractor {
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
         let destPath = destination.standardizedFileURL.path
         var result = ZipExtractResult()
+        let fileEntries = entries.filter { !ZipSafety.isDirectoryEntry($0.name) }
 
-        for entry in entries {
-            if ZipSafety.isDirectoryEntry(entry.name) { continue }
+        for (index, entry) in fileEntries.enumerated() {
+            if cancelled?() == true { throw ZipError.cancelled }
+            progress?(index, fileEntries.count, entry.name)
             guard let parts = ZipSafety.safeComponents(for: entry.name) else {
-                result.skipped.append(entry.name); continue
+                result.skipped.append("\(entry.name) (unsafe path refused)"); continue
             }
             if ZipSafety.isSymlink(externalAttributes: entry.externalAttributes) {
-                result.skipped.append(entry.name + " (symlink refused)"); continue
+                result.skipped.append("\(entry.name) (symlink refused)"); continue
             }
             if entry.flags & 0x1 != 0 {
-                result.skipped.append(entry.name + " (encrypted)"); continue
+                result.skipped.append("\(entry.name) (encrypted)"); continue
             }
             guard ZipSafety.withinLimits(entryCount: entries.count, totalBytes: total,
                                          entryBytes: entry.uncompressedSize,
                                          compressedBytes: entry.compressedSize) else {
-                result.skipped.append(entry.name + " (too large)"); continue
+                result.skipped.append("\(entry.name) (too large)"); continue
             }
             var out = destination
             for part in parts { out.appendPathComponent(part) }
-            // Belt and braces: the final path must stay inside destination.
             guard out.standardizedFileURL.path.hasPrefix(destPath + "/") else {
-                result.skipped.append(entry.name); continue
+                result.skipped.append("\(entry.name) (unsafe path refused)"); continue
             }
-            progress?(parts.last ?? entry.name)
-            let payload = try entryData(data, entry)
-            guard zipCRC32(payload) == entry.crc else {
-                throw ZipError.corrupt("CRC mismatch for \(entry.name)")
+            do {
+                try fm.createDirectory(at: out.deletingLastPathComponent(),
+                                       withIntermediateDirectories: true)
+                out = uniqueURL(out)
+                try extractEntry(handle: handle, entry: entry, to: out, cancelled: cancelled)
+                result.extracted.append(out)
+            } catch ZipError.cancelled {
+                try? fm.removeItem(at: out)
+                throw ZipError.cancelled
+            } catch {
+                try? fm.removeItem(at: out)
+                result.skipped.append("\(entry.name) (\(error.localizedDescription))")
             }
-            try fm.createDirectory(at: out.deletingLastPathComponent(),
-                                   withIntermediateDirectories: true)
-            out = uniqueURL(out)
-            try payload.write(to: out, options: .atomic)
-            result.extracted.append(out)
         }
+        progress?(fileEntries.count, fileEntries.count, "")
         return result
+    }
+
+    /// Streams one entry to disk in chunks, verifying size and CRC.
+    private static func extractEntry(handle: FileHandle, entry: Entry, to out: URL,
+                                     cancelled: (() -> Bool)?) throws {
+        let fm = FileManager.default
+        try handle.seek(toOffset: entry.localHeaderOffset)
+        let header = try readExact(handle, 30)
+        guard header.count == 30, u32(header, 0) == 0x0403_4B50 else {
+            throw ZipError.corrupt("bad local header for \(entry.name)")
+        }
+        let nameLen = Int(u16(header, 26))
+        let extraLen = Int(u16(header, 28))
+        try handle.seek(toOffset: entry.localHeaderOffset + 30 + UInt64(nameLen + extraLen))
+
+        guard fm.createFile(atPath: out.path, contents: nil) else {
+            throw ZipError.corrupt("could not create \(out.lastPathComponent)")
+        }
+        let writer = try FileHandle(forWritingTo: out)
+        defer { try? writer.close() }
+
+        var crcState: UInt32 = 0xFFFF_FFFF
+        var written: UInt64 = 0
+        func emit(_ chunk: Data) throws {
+            crcState = zipCRC32Update(crcState, chunk)
+            written += UInt64(chunk.count)
+            try writer.write(contentsOf: chunk)
+        }
+
+        var remaining = entry.compressedSize
+        switch entry.method {
+        case 0: // stored
+            while remaining > 0 {
+                if cancelled?() == true { throw ZipError.cancelled }
+                let chunk = try readExact(handle, Int(min(remaining, 1 << 20)))
+                if chunk.isEmpty { throw ZipError.corrupt("truncated data for \(entry.name)") }
+                remaining -= UInt64(chunk.count)
+                try emit(chunk)
+            }
+        case 8: // deflate, streamed through Compression
+            var stream = compression_stream(dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
+                                            dst_size: 0,
+                                            src_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
+                                            src_size: 0, state: nil)
+            guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+                throw ZipError.corrupt("inflate init failed for \(entry.name)")
+            }
+            defer { compression_stream_destroy(&stream) }
+            let outBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 1 << 18)
+            defer { outBuffer.deallocate() }
+            var input = Data()
+            var inputOffset = 0
+            var finished = false
+            while !finished {
+                if cancelled?() == true { throw ZipError.cancelled }
+                if inputOffset >= input.count, remaining > 0 {
+                    input = try readExact(handle, Int(min(remaining, 1 << 20)))
+                    if input.isEmpty { throw ZipError.corrupt("truncated data for \(entry.name)") }
+                    remaining -= UInt64(input.count)
+                    inputOffset = 0
+                }
+                let isLast = remaining == 0
+                let status: compression_status = input.withUnsafeBytes { raw in
+                    let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                    stream.src_ptr = UnsafeMutablePointer(mutating: base?.advanced(by: inputOffset)
+                        ?? UnsafePointer<UInt8>(bitPattern: 1)!)
+                    stream.src_size = input.count - inputOffset
+                    stream.dst_ptr = outBuffer
+                    stream.dst_size = 1 << 18
+                    let flags = isLast ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+                    return compression_stream_process(&stream, flags)
+                }
+                inputOffset = input.count - stream.src_size
+                let produced = (1 << 18) - stream.dst_size
+                if produced > 0 {
+                    try emit(Data(bytes: outBuffer, count: produced))
+                }
+                switch status {
+                case COMPRESSION_STATUS_OK:
+                    if isLast && produced == 0 && inputOffset >= input.count {
+                        throw ZipError.corrupt("inflate stalled for \(entry.name)")
+                    }
+                case COMPRESSION_STATUS_END:
+                    finished = true
+                default:
+                    throw ZipError.corrupt("inflate failed for \(entry.name)")
+                }
+            }
+        default:
+            throw ZipError.unsupported("compression method \(entry.method) for \(entry.name)")
+        }
+
+        guard written == entry.uncompressedSize else {
+            throw ZipError.corrupt("size mismatch for \(entry.name): wrote \(written), expected \(entry.uncompressedSize)")
+        }
+        guard (crcState ^ 0xFFFF_FFFF) == entry.crc else {
+            throw ZipError.corrupt("CRC mismatch for \(entry.name)")
+        }
+    }
+
+    private static func readExact(_ handle: FileHandle, _ count: Int) throws -> Data {
+        var data = Data()
+        while data.count < count {
+            guard let chunk = try handle.read(upToCount: count - data.count), !chunk.isEmpty else { break }
+            data.append(chunk)
+        }
+        return data
     }
 
     private static func uniqueURL(_ url: URL) -> URL {
@@ -104,7 +222,7 @@ enum ZipExtractor {
         }
     }
 
-    // MARK: - Parsing
+    // MARK: - Parsing (central directory read from file tail)
 
     private static func u16(_ d: Data, _ o: Int) -> UInt16 {
         UInt16(d[o]) | (UInt16(d[o + 1]) << 8)
@@ -116,38 +234,44 @@ enum ZipExtractor {
         UInt64(u32(d, o)) | (UInt64(u32(d, o + 4)) << 32)
     }
 
-    private static func readCentralDirectory(_ data: Data) throws -> [Entry] {
-        // Find End Of Central Directory record (scan last 64 KB + comment).
-        let sig: [UInt8] = [0x50, 0x4B, 0x05, 0x06] // PK\x05\x06
-        let scanStart = max(0, data.count - 65_557)
+    private static func readCentralDirectory(handle: FileHandle, fileSize: UInt64) throws -> [Entry] {
+        guard fileSize >= 22 else { throw ZipError.notAZip }
+        let tailCount = Int(min(fileSize, 65_557))
+        try handle.seek(toOffset: fileSize - UInt64(tailCount))
+        let tail = try readExact(handle, tailCount)
+        let sig: [UInt8] = [0x50, 0x4B, 0x05, 0x06]
         var eocd: Int? = nil
-        if data.count >= 22 {
-            var i = data.count - 22
-            while i >= scanStart {
-                if Array(data[i..<(i + 4)]) == sig { eocd = i; break }
-                i -= 1
-            }
+        var i = tail.count - 22
+        while i >= 0 {
+            if Array(tail[i..<(i + 4)]) == sig { eocd = i; break }
+            i -= 1
         }
         guard let e = eocd else { throw ZipError.notAZip }
-        var count = Int(u16(data, e + 10))
-        var cdOffset = UInt64(u32(data, e + 16))
-        // ZIP64 end-of-central-directory locator/record, if present.
-        if count == 0xFFFF || cdOffset == 0xFFFF_FFFF {
+        var count = Int(u16(tail, e + 10))
+        var cdSize = UInt64(u32(tail, e + 12))
+        var cdOffset = UInt64(u32(tail, e + 16))
+        if count == 0xFFFF || cdOffset == 0xFFFF_FFFF || cdSize == 0xFFFF_FFFF {
             let locSig: [UInt8] = [0x50, 0x4B, 0x06, 0x07]
-            guard e >= 20, Array(data[(e - 20)..<(e - 16)]) == locSig else {
+            guard e >= 20, Array(tail[(e - 20)..<(e - 16)]) == locSig else {
                 throw ZipError.corrupt("missing ZIP64 locator")
             }
-            let recOffset = Int(u64(data, e - 20 + 8))
-            guard recOffset + 56 <= data.count, u32(data, recOffset) == 0x0606_4B50 else {
+            let recOffset = u64(tail, e - 20 + 8)
+            try handle.seek(toOffset: recOffset)
+            let rec = try readExact(handle, 56)
+            guard rec.count == 56, u32(rec, 0) == 0x0606_4B50 else {
                 throw ZipError.corrupt("bad ZIP64 record")
             }
-            count = Int(u64(data, recOffset + 32))
-            cdOffset = u64(data, recOffset + 48)
+            count = Int(u64(rec, 32))
+            cdSize = u64(rec, 40)
+            cdOffset = u64(rec, 48)
         }
         guard count <= ZipSafety.maxEntries else { throw ZipError.tooLarge }
+        try handle.seek(toOffset: cdOffset)
+        let data = try readExact(handle, Int(cdSize))
+        guard data.count == Int(cdSize) else { throw ZipError.corrupt("truncated central directory") }
 
         var entries: [Entry] = []
-        var o = Int(cdOffset)
+        var o = 0
         for _ in 0..<count {
             guard o + 46 <= data.count, u32(data, o) == 0x0201_4B50 else {
                 throw ZipError.corrupt("bad central directory entry")
@@ -166,10 +290,8 @@ enum ZipExtractor {
                 throw ZipError.corrupt("truncated central directory")
             }
             let nameData = data[(o + 46)..<(o + 46 + nameLen)]
-            // Bit 11 of flags = UTF-8 names; otherwise assume CP437-ish ASCII.
             let name = String(data: nameData, encoding: .utf8)
                 ?? String(data: nameData, encoding: .isoLatin1) ?? ""
-            // ZIP64 extra field (0x0001): values in order uncomp, comp, offset.
             var x = o + 46 + nameLen
             let xEnd = x + extraLen
             while x + 4 <= xEnd {
@@ -188,43 +310,5 @@ enum ZipExtractor {
             o += 46 + nameLen + extraLen + commentLen
         }
         return entries
-    }
-
-    private static func entryData(_ data: Data, _ entry: Entry) throws -> Data {
-        let o = Int(entry.localHeaderOffset)
-        guard o + 30 <= data.count, u32(data, o) == 0x0403_4B50 else {
-            throw ZipError.corrupt("bad local header for \(entry.name)")
-        }
-        let nameLen = Int(u16(data, o + 26))
-        let extraLen = Int(u16(data, o + 28))
-        let start = o + 30 + nameLen + extraLen
-        let end = start + Int(entry.compressedSize)
-        guard start >= 0, end <= data.count else {
-            throw ZipError.corrupt("truncated data for \(entry.name)")
-        }
-        let raw = data[start..<end]
-        switch entry.method {
-        case 0: // stored
-            return Data(raw)
-        case 8: // deflate
-            return try inflate(Data(raw), expectedSize: Int(entry.uncompressedSize))
-        default:
-            throw ZipError.unsupported("compression method \(entry.method) for \(entry.name)")
-        }
-    }
-
-    private static func inflate(_ raw: Data, expectedSize: Int) throws -> Data {
-        if expectedSize == 0 { return Data() }
-        var out = Data(count: expectedSize)
-        let written: Int = out.withUnsafeMutableBytes { dst in
-            raw.withUnsafeBytes { src in
-                compression_decode_buffer(
-                    dst.baseAddress!.assumingMemoryBound(to: UInt8.self), expectedSize,
-                    src.baseAddress!.assumingMemoryBound(to: UInt8.self), raw.count,
-                    nil, COMPRESSION_ZLIB)
-            }
-        }
-        guard written == expectedSize else { throw ZipError.corrupt("inflate failed") }
-        return out
     }
 }

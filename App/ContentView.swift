@@ -13,6 +13,13 @@ final class Library: ObservableObject {
     @Published var items: [LibraryItem] = []
     @Published var folder: URL
     @Published var importStatus: String = ""
+    @Published var importRunning = false
+    @Published var importProgressFraction: Double = 0
+    @Published var importProgressText: String = ""
+    @Published var importCurrentFile: String = ""
+    @Published var importLog: [String] = []
+    var importCancelFlag = ImportCancelFlag()
+    var lastAnnouncedPercent = -1
 
     init() {
         folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -32,124 +39,38 @@ final class Library: ObservableObject {
         }.sorted { ($0.isFolder ? 0 : 1, $0.name.lowercased()) < ($1.isFolder ? 0 : 1, $1.name.lowercased()) }
     }
 
-    /// Imports files picked from Files, iCloud Drive, Dropbox or any other
-    /// Files provider (the document picker shows every enabled location).
-    /// Zip archives are extracted into Imports/<archive name>/.
-    @discardableResult
-    func importFiles(_ urls: [URL]) -> [URL] {
-        var notes: [String] = []
-        var destinations: [URL] = []
-        for u in urls {
-            let scoped = u.startAccessingSecurityScopedResource()
-            defer { if scoped { u.stopAccessingSecurityScopedResource() } }
-            if isDirectory(u) {
-                let (note, dest) = copyFolder(u)
-                notes.append(note)
-                if let dest { destinations.append(dest) }
-                continue
-            }
-            if kind(of: u) == .archive {
-                notes.append(extractArchive(u))
-                continue
-            }
-            let destFolder: String
-            switch kind(of: u) {
-            case .midi: destFolder = "MIDI"
-            case .soundfont: destFolder = "Soundfonts"
-            default: destFolder = "Music"
-            }
-            let dest = uniqueDestination(folder.appendingPathComponent(destFolder)
-                .appendingPathComponent(u.lastPathComponent))
-            do {
-                try FileManager.default.copyItem(at: u, to: dest)
-                destinations.append(dest)
-                notes.append("Imported \(u.lastPathComponent)")
-            } catch {
-                notes.append("Could not import \(u.lastPathComponent): \(error.localizedDescription)")
-            }
-        }
-        importStatus = notes.joined(separator: ". ")
-        announce(importStatus)
-        reload()
-        return destinations
-    }
-
-    /// Copies a whole folder (from Files/iCloud/Dropbox) into Imports/,
-    /// preserving its structure recursively. Zips inside are left as
-    /// files; extract them from their detail screen.
-    func importFolder(_ url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        importStatus = copyFolder(url).note
-        announce(importStatus)
-        reload()
-    }
-
     /// Import every file sitting beside a chosen file, if the picker
     /// granted access to the parent folder. iOS usually scopes access
     /// to the picked file only, so this can honestly fail; the folder
     /// picker and zip routes remain the reliable ones.
-    func importBesideFile(_ url: URL) -> [URL] {
+    func importBesideFileAsync(_ url: URL, completion: @escaping ([URL]) -> Void) {
         let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let parent = url.deletingLastPathComponent()
         let parentScoped = parent.startAccessingSecurityScopedResource()
-        defer { if parentScoped { parent.stopAccessingSecurityScopedResource() } }
-        guard let siblings = try? FileManager.default.contentsOfDirectory(
-            at: parent, includingPropertiesForKeys: [.isDirectoryKey]),
-              siblings.count > 1 else {
-            importStatus = "iOS only gave AudiFun access to \(url.lastPathComponent) itself, not the files beside it. Use Import a whole folder, or zip the folder in Files and import the zip."
+        let siblings = (try? FileManager.default.contentsOfDirectory(
+            at: parent, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        if siblings.count <= 1 {
+            if parentScoped { parent.stopAccessingSecurityScopedResource() }
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            importStatus = "iOS only gave AudiFun access to \(url.lastPathComponent) itself, not the files beside it. Importing just that file. Use Import a whole folder for the rest."
             announce(importStatus)
-            return importFiles([url])
+            logImport(importStatus)
+            importFilesAsync([url], completion: completion)
+        } else {
+            // Hold scope until async import finishes.
+            importFilesAsync(siblings) { destinations in
+                if parentScoped { parent.stopAccessingSecurityScopedResource() }
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                completion(destinations)
+            }
         }
-        return importFiles(siblings)
     }
 
     func isDirectory(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
     }
 
-    /// Recursive folder copy into Imports/. Caller holds security scope.
-    private func copyFolder(_ url: URL) -> (note: String, dest: URL?) {
-        let dest = uniqueDestination(folder.appendingPathComponent("Imports")
-            .appendingPathComponent(url.lastPathComponent))
-        do {
-            try FileManager.default.copyItem(at: url, to: dest)
-            let count = countFiles(in: dest)
-            return ("Imported folder \(url.lastPathComponent) into Imports, \(count) files", dest)
-        } catch {
-            return ("Could not import folder \(url.lastPathComponent): \(error.localizedDescription)", nil)
-        }
-    }
-
-    private func countFiles(in folder: URL) -> Int {
-        guard let walker = FileManager.default.enumerator(
-            at: folder, includingPropertiesForKeys: [.isDirectoryKey]) else { return 0 }
-        var n = 0
-        for case let url as URL in walker {
-            if !isDirectory(url) { n += 1 }
-        }
-        return n
-    }
-
-    @discardableResult
-    func extractArchive(_ url: URL) -> String {
-        let base = url.deletingPathExtension().lastPathComponent
-        let dest = uniqueDestination(folder.appendingPathComponent("Imports")
-            .appendingPathComponent(base))
-        do {
-            let result = try ZipExtractor.extract(zipURL: url, to: dest)
-            var note = "Extracted \(result.extracted.count) files from \(url.lastPathComponent) into Imports/\(dest.lastPathComponent)"
-            if !result.skipped.isEmpty {
-                note += ". Skipped \(result.skipped.count): " + result.skipped.prefix(5).joined(separator: ", ")
-            }
-            return note
-        } catch {
-            return "Could not extract \(url.lastPathComponent): \(error.localizedDescription)"
-        }
-    }
-
-    private func uniqueDestination(_ url: URL) -> URL {
+    func uniqueDestination(_ url: URL) -> URL {
         let fm = FileManager.default
         if !fm.fileExists(atPath: url.path) { return url }
         let dir = url.deletingLastPathComponent()
@@ -164,7 +85,7 @@ final class Library: ObservableObject {
         }
     }
 
-    private func announce(_ message: String) {
+    func announce(_ message: String) {
         guard !message.isEmpty else { return }
         UIAccessibility.post(notification: .announcement, argument: message)
     }
@@ -263,9 +184,28 @@ struct ContentView: View {
                         .accessibilityHint("Pick any one file inside a folder. AudiFun tries to import its neighbours too. If iOS blocks that, it imports the chosen file and says so")
                     Text("Whole folder: tap Import a whole folder, go into the folder, then tap Open. That needs no Select button.")
                     Text("Zip fallback, always works: in the Files app, long-press the folder, choose Compress, then share the zip to AudiFun or import it here. AudiFun extracts it into Imports.")
+                    if library.importRunning {
+                        ProgressView(value: library.importProgressFraction)
+                            .accessibilityLabel("Import progress")
+                            .accessibilityValue("\(Int(library.importProgressFraction * 100)) percent")
+                        Text(library.importProgressText)
+                            .accessibilityLabel("Import progress: \(library.importProgressText)")
+                        if !library.importCurrentFile.isEmpty {
+                            Text("Current file: \(library.importCurrentFile)")
+                        }
+                        Button("Cancel import") { library.cancelImport() }
+                    }
                     if !library.importStatus.isEmpty {
                         Text(library.importStatus)
                             .accessibilityLabel("Import status: \(library.importStatus)")
+                    }
+                    Button("Copy import diagnostics") { library.copyDiagnostics() }
+                        .accessibilityHint("Copies version, free space, library contents and the import log, to paste to Charlotte if an import fails")
+                    if !library.importLog.isEmpty {
+                        Text("Import log, latest last:")
+                        ForEach(Array(library.importLog.suffix(15).enumerated()), id: \.offset) { _, line in
+                            Text(line).font(.caption)
+                        }
                     }
                     Text("Dropbox: install the Dropbox app, sign in, then enable Dropbox in Files under Browse, More, Edit. It then appears as a location in the import picker. No separate AudiFun Dropbox login is needed.")
                 }
@@ -292,11 +232,15 @@ struct ContentView: View {
             .sheet(item: $importerMode) { mode in
                 DocumentPicker(mode: mode) { urls in
                     importerMode = nil
-                    let destinations = mode == .besideFile
-                        ? urls.flatMap { library.importBesideFile($0) }
-                        : library.importFiles(urls)
-                    if let sf = findSoundfont(in: destinations) {
-                        engine.setSoundfont(sf)
+                    let finish: ([URL]) -> Void = { destinations in
+                        if let sf = findSoundfont(in: destinations) {
+                            engine.setSoundfont(sf)
+                        }
+                    }
+                    if mode == .besideFile, let first = urls.first {
+                        library.importBesideFileAsync(first, completion: finish)
+                    } else {
+                        library.importFilesAsync(urls, completion: finish)
                     }
                 } onCancel: { importerMode = nil }
             }
@@ -314,12 +258,13 @@ struct ContentView: View {
             .onOpenURL { url in
                 // Share / Open-in from Files: single files, zips, and
                 // folders where iOS offers them.
-                let destinations = library.importFiles([url])
-                if let sf = findSoundfont(in: destinations) {
-                    engine.setSoundfont(sf)
-                } else if !library.isDirectory(url), kind(of: url) != .archive,
-                          let first = destinations.first {
-                    engine.play(first)
+                library.importFilesAsync([url]) { destinations in
+                    if let sf = findSoundfont(in: destinations) {
+                        engine.setSoundfont(sf)
+                    } else if !library.isDirectory(url), kind(of: url) != .archive,
+                              let first = destinations.first {
+                        engine.play(first)
+                    }
                 }
             }
         }
@@ -501,8 +446,7 @@ struct FileRow: View {
             Button("Quick Look preview") { showingQuickLook = true }
             if kind(of: url) == .archive {
                 Button("Extract zip archive") {
-                    library.importStatus = library.extractArchive(url)
-                    library.reload()
+                    library.extractArchiveAsync(url)
                 }
             }
         }
@@ -517,8 +461,7 @@ struct FileRow: View {
             Button("Quick Look preview") { showingQuickLook = true }
             if kind(of: url) == .archive {
                 Button("Extract zip archive") {
-                    library.importStatus = library.extractArchive(url)
-                    library.reload()
+                    library.extractArchiveAsync(url)
                 }
             }
         }
@@ -541,9 +484,7 @@ struct FileRow: View {
 
     func activate() {
         if kind(of: url) == .archive {
-            library.importStatus = library.extractArchive(url)
-            UIAccessibility.post(notification: .announcement, argument: library.importStatus)
-            library.reload()
+            library.extractArchiveAsync(url)
         } else {
             engine.play(url)
         }
@@ -571,10 +512,7 @@ struct FileDetailView: View {
                 Section("Actions") {
                     if kind(of: url) == .archive {
                         Button("Extract zip archive into Imports") {
-                            library.importStatus = library.extractArchive(url)
-                            UIAccessibility.post(notification: .announcement,
-                                                 argument: library.importStatus)
-                            library.reload()
+                            library.extractArchiveAsync(url)
                         }
                     } else if kind(of: url) == .soundfont {
                         Button("Load soundfont") { engine.setSoundfont(url) }

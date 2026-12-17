@@ -20,10 +20,11 @@ check(ZipSafety.isSymlink(externalAttributes: 0o120777 << 16), "symlink detected
 check(!ZipSafety.isSymlink(externalAttributes: 0o100644 << 16), "regular file not symlink")
 check(ZipSafety.withinLimits(entryCount: 10, totalBytes: 1000, entryBytes: 500, compressedBytes: 250), "within limits")
 check(!ZipSafety.withinLimits(entryCount: 99999, totalBytes: 0, entryBytes: 0, compressedBytes: 0), "too many entries")
-check(!ZipSafety.withinLimits(entryCount: 1, totalBytes: 3_000_000_000, entryBytes: 0, compressedBytes: 0), "total too large")
+check(!ZipSafety.withinLimits(entryCount: 1, totalBytes: 20_000_000_000, entryBytes: 0, compressedBytes: 0), "total too large")
 check(!ZipSafety.withinLimits(entryCount: 1, totalBytes: 100_000_000, entryBytes: 100_000_000, compressedBytes: 1000), "zip bomb ratio refused")
 check(zipCRC32(Data("123456789".utf8)) == 0xCBF43926, "CRC32 check value")
 check(zipCRC32(Data()) == 0, "CRC32 empty")
+check((zipCRC32Update(zipCRC32Update(0xFFFF_FFFF, Data("1234".utf8)), Data("56789".utf8)) ^ 0xFFFF_FFFF) == 0xCBF43926, "CRC32 incremental")
 
 if failures > 0 { print("\(failures) failures"); exit(1) }
 print("zip safety tests passed")
