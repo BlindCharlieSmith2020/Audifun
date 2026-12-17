@@ -30,6 +30,7 @@
 				<string>com.audifun.ogg</string>
 				<string>com.audifun.sf2</string>
 				<string>public.zip-archive</string>
+				<string>public.folder</string>
 			</array>
 		</dict>
 	</array>

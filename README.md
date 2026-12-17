@@ -91,3 +91,10 @@ candidate and need not spend a sideload slot permanently.
 - OGG decoded whole-file into memory; very long files use RAM.
 - Speed control affects audio/MIDI; OGG speed is not yet applied.
 - Not yet compiled on iOS — first CI build is the real test.
+
+## Importing folders (0.4.2)
+
+- **Import a whole folder**: go into the folder in the picker, tap **Open**. No Select button needed.
+- **Import files and folders**: tapping one file imports just it; if Select circles appear, tick several then Open. (In LiveContainer the picker's Select mode may not appear — that is an iOS/LiveContainer picker limit, not your mistake.)
+- **Import everything beside a chosen file**: pick one file; AudiFun tries its neighbours and honestly says if iOS blocked it.
+- **Zip fallback (always works)**: in Files, long-press folder → Compress → Share/Open-in to AudiFun, or import the zip. It extracts into Imports.

@@ -85,6 +85,26 @@ final class Library: ObservableObject {
         reload()
     }
 
+    /// Import every file sitting beside a chosen file, if the picker
+    /// granted access to the parent folder. iOS usually scopes access
+    /// to the picked file only, so this can honestly fail; the folder
+    /// picker and zip routes remain the reliable ones.
+    func importBesideFile(_ url: URL) -> [URL] {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let parent = url.deletingLastPathComponent()
+        let parentScoped = parent.startAccessingSecurityScopedResource()
+        defer { if parentScoped { parent.stopAccessingSecurityScopedResource() } }
+        guard let siblings = try? FileManager.default.contentsOfDirectory(
+            at: parent, includingPropertiesForKeys: [.isDirectoryKey]),
+              siblings.count > 1 else {
+            importStatus = "iOS only gave AudiFun access to \(url.lastPathComponent) itself, not the files beside it. Use Import a whole folder, or zip the folder in Files and import the zip."
+            announce(importStatus)
+            return importFiles([url])
+        }
+        return importFiles(siblings)
+    }
+
     func isDirectory(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
     }
@@ -154,7 +174,7 @@ struct ContentView: View {
     @StateObject var engine = PlayerEngine()
     @StateObject var library = Library()
     @StateObject var converter = BatchConverter()
-    @State var showingImporter = false
+    @State var importerMode: ImportMode? = nil
     @State var showingConvertFiles = false
     @State var showingConvertFolder = false
     @State var convertFormat: ConvertFormat = .m4a
@@ -235,11 +255,14 @@ struct ContentView: View {
                     Text("Output goes to the Converted folder, keeping file names. MIDI files render through your loaded soundfont.")
                 }
                 Section("Import") {
-                    Button("Import files and folders from Files, iCloud or Dropbox") { showingImporter = true }
-                        .accessibilityHint("Opens the document picker. To pick a folder, do not tap into it. Tap the More button, choose Select, tap the circle beside the folder and any files, then tap Open. Folders copy into Imports with everything inside. Zip archives are extracted automatically")
-                    Button("Import a folder") { showingImporter = true }
-                        .accessibilityHint("Same picker. Tap the More button, choose Select, tap the circle beside the folder, then tap Open. Do not tap into the folder first")
-                    Text("Picking a folder: in the picker, tap the More button (three dots), choose Select, tap the circle beside the folder, then Open. Tapping the folder itself just opens it to look inside.")
+                    Button("Import a whole folder") { importerMode = .folder }
+                        .accessibilityHint("Opens the picker. Go into the folder you want, then tap Open at the top. The whole folder copies into Imports with everything inside")
+                    Button("Import files and folders from Files, iCloud or Dropbox") { importerMode = .filesAndFolders }
+                        .accessibilityHint("Opens the picker. Tapping one file imports just that file. If Select circles appear, tick several files or folders, then tap Open. Zip archives are extracted automatically")
+                    Button("Import everything beside a chosen file") { importerMode = .besideFile }
+                        .accessibilityHint("Pick any one file inside a folder. AudiFun tries to import its neighbours too. If iOS blocks that, it imports the chosen file and says so")
+                    Text("Whole folder: tap Import a whole folder, go into the folder, then tap Open. That needs no Select button.")
+                    Text("Zip fallback, always works: in the Files app, long-press the folder, choose Compress, then share the zip to AudiFun or import it here. AudiFun extracts it into Imports.")
                     if !library.importStatus.isEmpty {
                         Text(library.importStatus)
                             .accessibilityLabel("Import status: \(library.importStatus)")
@@ -266,13 +289,16 @@ struct ContentView: View {
             // device (and as a LiveContainer guest). A multi-select
             // .item picker lets Charlie tick files AND folders with
             // Select mode circles, then Open.
-            .sheet(isPresented: $showingImporter) {
-                DocumentPicker(isPresented: $showingImporter) { urls in
-                    let destinations = library.importFiles(urls)
+            .sheet(item: $importerMode) { mode in
+                DocumentPicker(mode: mode) { urls in
+                    importerMode = nil
+                    let destinations = mode == .besideFile
+                        ? urls.flatMap { library.importBesideFile($0) }
+                        : library.importFiles(urls)
                     if let sf = findSoundfont(in: destinations) {
                         engine.setSoundfont(sf)
                     }
-                }
+                } onCancel: { importerMode = nil }
             }
             .fileImporter(isPresented: $showingConvertFiles,
                           allowedContentTypes: [.audio, .midi, UTType(filenameExtension: "ogg") ?? .data],
@@ -280,14 +306,21 @@ struct ContentView: View {
                 if case .success(let urls) = result { startConversion(urls) }
             }
             .sheet(isPresented: $showingConvertFolder) {
-                DocumentPicker(isPresented: $showingConvertFolder) { urls in
+                DocumentPicker(mode: .folder) { urls in
+                    showingConvertFolder = false
                     startConversion(urls)
-                }
+                } onCancel: { showingConvertFolder = false }
             }
             .onOpenURL { url in
-                library.importFiles([url])
-                if kind(of: url) == .soundfont { engine.setSoundfont(url) }
-                else if kind(of: url) != .archive { engine.play(url) }
+                // Share / Open-in from Files: single files, zips, and
+                // folders where iOS offers them.
+                let destinations = library.importFiles([url])
+                if let sf = findSoundfont(in: destinations) {
+                    engine.setSoundfont(sf)
+                } else if !library.isDirectory(url), kind(of: url) != .archive,
+                          let first = destinations.first {
+                    engine.play(first)
+                }
             }
         }
     }
@@ -330,40 +363,65 @@ struct ContentView: View {
     }
 }
 
-/// Multi-select document picker for files AND folders together.
-/// Content type .item covers files and folders; allowsMultipleSelection
-/// gives the Select mode with circles beside every item, folders
-/// included, so Open enables once anything is ticked. (The old
-/// folder-only SwiftUI fileImporter navigated into folders and left
-/// Open greyed out, with no way to choose the folder itself.)
+enum ImportMode: String, Identifiable {
+    case folder, filesAndFolders, besideFile
+    var id: String { rawValue }
+}
+
+/// Document picker presented as a proper modal from a host view
+/// controller, NOT embedded in a SwiftUI sheet. Embedding it broke
+/// the picker's own navigation bar on device (no More button on the
+/// first screen, no Select inside folders, as a LiveContainer
+/// guest). Modes avoid depending on Select mode at all:
+/// - folder: single folder type; navigate INTO the folder, tap Open.
+/// - filesAndFolders: multi-select .item; tapping one file imports
+///   just it even if Select circles never appear.
+/// - besideFile: single file; caller tries importing neighbours.
 struct DocumentPicker: UIViewControllerRepresentable {
-    @Binding var isPresented: Bool
+    var mode: ImportMode
     var onPick: ([URL]) -> Void
+    var onCancel: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item],
-                                                    asCopy: false)
-        picker.allowsMultipleSelection = true
-        picker.shouldShowFileExtensions = true
-        picker.delegate = context.coordinator
-        return picker
+    func makeUIViewController(context: Context) -> UIViewController {
+        let host = PickerHostViewController()
+        host.onAppear = { [weak host] in
+            guard let host, !context.coordinator.presented else { return }
+            context.coordinator.presented = true
+            let types: [UTType] = mode == .folder ? [.folder] : [.item]
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: types,
+                                                        asCopy: false)
+            picker.allowsMultipleSelection = (mode == .filesAndFolders)
+            picker.shouldShowFileExtensions = true
+            picker.delegate = context.coordinator
+            picker.modalPresentationStyle = .fullScreen
+            host.present(picker, animated: true)
+        }
+        return host
     }
 
-    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+    func updateUIViewController(_ controller: UIViewController, context: Context) {}
 
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
         let parent: DocumentPicker
+        var presented = false
         init(_ parent: DocumentPicker) { self.parent = parent }
         func documentPicker(_ controller: UIDocumentPickerViewController,
                             didPickDocumentsAt urls: [URL]) {
-            parent.isPresented = false
-            parent.onPick(urls)
+            controller.dismiss(animated: true) { self.parent.onPick(urls) }
         }
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            parent.isPresented = false
+            controller.dismiss(animated: true) { self.parent.onCancel() }
         }
+    }
+}
+
+final class PickerHostViewController: UIViewController {
+    var onAppear: (() -> Void)?
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        onAppear?()
     }
 }
 
